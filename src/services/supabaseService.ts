@@ -13,6 +13,8 @@ import {
   findRegisteredUser,
   getAllRegisteredUsers,
   AdminUserOpenTradeCounts,
+  AdminCloudReferralEntry,
+  AdminCloudReferralsSnapshot,
   extractOpenTradeCountsFromCloudPayloads,
 } from '../utils/financialStorage';
 import { TradingAccount, Transaction, Position, PendingOrder, ClosedTrade } from '../types';
@@ -948,7 +950,8 @@ class SupabaseService {
     basePath: string,
     timeoutMs = 12000,
     pageSize = 1000,
-    maxPages = 10
+    maxPages = 10,
+    allowMissingTable = false
   ): Promise<{ ok: boolean; rows: any[]; status: number }> {
     const allRows: any[] = [];
     const sep = basePath.includes('?') ? '&' : '?';
@@ -964,12 +967,21 @@ class SupabaseService {
           if (this.checkResponseQuota(res)) {
             return { ok: false, rows: [], status: res.status };
           }
-          if (res.ok || res.status === 401 || res.status === 403) {
+          if (
+            res.ok ||
+            res.status === 401 ||
+            res.status === 403 ||
+            (allowMissingTable && res.status === 404)
+          ) {
             break;
           }
         } catch {
           res = null;
         }
+      }
+
+      if (allowMissingTable && res && res.status === 404) {
+        return { ok: true, rows: [], status: 404 };
       }
 
       if (!res || !res.ok) {
@@ -994,108 +1006,146 @@ class SupabaseService {
     users: UserAuthProfile[];
     financesByEmail: Record<string, UserFinancialState>;
     openTradesByEmail?: Record<string, AdminUserOpenTradeCounts>;
+    cloudReferralsData?: AdminCloudReferralsSnapshot;
   } | null> {
     if (!this.config || !this.getSessionToken() || this.isQuotaRestricted()) return null;
 
     try {
-      const [usersFetch, finFetch, actRes, cloudStatesFetch] = await Promise.all([
+      const [usersFetch, finFetch, actFetch, cloudStatesFetch, referralsFetch] = await Promise.all([
         this.fetchAllSupabaseRows(
-          `vtm_registered_users?select=uid,email,name,phone_number,country_code,country_name,account_number,role,referred_by_code,created_at&order=created_at.desc`,
-          12000
+          `vtm_registered_users?select=uid,email,name,phone_number,country_code,country_name,account_number,role,referred_by_code,created_at&order=created_at.desc,email.asc`,
+          12000,
+          1000,
+          10
         ),
         this.fetchAllSupabaseRows(
-          `vtm_user_finances?select=user_email,user_key,user_name,wallet_balance,accounts,transactions,selected_account_id,last_updated&order=last_updated.desc`,
-          12000
+          `vtm_user_finances?select=user_email,user_key,user_name,wallet_balance,accounts,transactions,selected_account_id,last_updated&order=last_updated.desc,user_email.asc`,
+          12000,
+          1000,
+          10
         ),
-        this.proxyRest(
-          `user_activities?select=id,user_email,activity_type,description,metadata,created_at&activity_type=in.(SIGNUP,REGISTRATION,DEPOSIT,DEPOSIT_CRYPTO_PENDING,ACCOUNT_CREATED,OPEN_ACCOUNT,ACCOUNT_DELETED)&order=created_at.desc&limit=1000`,
-          { method: 'GET' },
-          10000
-        ).catch(() => null),
         this.fetchAllSupabaseRows(
-          `vtm_cloud_states?state_key=in.(STATE_TRADES,STATE_BOTS)&select=user_email,state_key,data`,
-          12000
+          `user_activities?select=id,user_email,activity_type,description,metadata,created_at&activity_type=in.(SIGNUP,REGISTRATION,DEPOSIT,DEPOSIT_CRYPTO_PENDING,ACCOUNT_CREATED,OPEN_ACCOUNT,ACCOUNT_DELETED,STATE_REFERRALS)&order=created_at.desc,id.desc`,
+          12000,
+          1000,
+          20
+        ),
+        this.fetchAllSupabaseRows(
+          `vtm_cloud_states?state_key=in.(STATE_TRADES,STATE_BOTS,STATE_REFERRALS)&select=user_email,state_key,data&order=user_email.asc,state_key.asc`,
+          12000,
+          1000,
+          10
+        ),
+        this.fetchAllSupabaseRows(
+          `vtm_referrals?select=id,referrer_email,referrer_code,referred_email,referred_name,referred_account_number,total_deposited_usd,total_commission_usd,status,created_at&order=created_at.desc,id.desc`,
+          12000,
+          1000,
+          10,
+          true
         ),
       ]);
 
-      this.checkResponseQuota(actRes);
-
-      // Require BOTH authoritative user directory and financial tables to succeed so partial/timed-out
-      // responses never produce mismatched user counts or missing marketer roles across devices.
-      if (!usersFetch.ok || !finFetch.ok) {
+      // Require ALL authoritative Supabase queries to succeed so partial/timed-out responses
+      // never produce fluctuating deposits, live accounts, marketer referrals, or user counts across devices.
+      if (
+        !usersFetch.ok ||
+        !finFetch.ok ||
+        !actFetch.ok ||
+        !cloudStatesFetch.ok ||
+        !referralsFetch.ok
+      ) {
         console.warn(
-          `[AdminSync] Incomplete Supabase snapshot (usersStatus=${usersFetch.status}, finStatus=${finFetch.status}). Keeping previous view.`
+          `[AdminSync] Incomplete Supabase snapshot (users=${usersFetch.status}, fin=${finFetch.status}, act=${actFetch.status}, cloudStates=${cloudStatesFetch.status}, referrals=${referralsFetch.status}). Keeping previous view.`
         );
         return null;
       }
 
       const usersRows = usersFetch.rows;
       const finRows = finFetch.rows;
-      const actRows: any[] = actRes && actRes.ok ? await actRes.json().catch(() => []) : [];
-      const cloudStatesFetchedOk = cloudStatesFetch.ok;
+      const actRows = actFetch.rows;
       const cloudStateRows = cloudStatesFetch.rows;
+      const referralRows = referralsFetch.rows;
 
       const registeredEmailsSet = new Set<string>();
+      const emailByUid: Record<string, string> = {};
+      const adminEmailsSet = new Set<string>();
+      const referredByEmail: Record<string, string> = {};
+
       usersRows.forEach((row: any) => {
-        if (row?.email) {
-          registeredEmailsSet.add(String(row.email).trim().toLowerCase());
+        if (!row?.email) return;
+        const cleanEmail = String(row.email).trim().toLowerCase();
+        registeredEmailsSet.add(cleanEmail);
+        if (this.isValidUuid(row.uid)) {
+          emailByUid[row.uid.trim().toLowerCase()] = cleanEmail;
+        }
+        if (row.role === 'admin') {
+          adminEmailsSet.add(cleanEmail);
+        }
+        if (row.referred_by_code && String(row.referred_by_code).trim()) {
+          referredByEmail[cleanEmail] = String(row.referred_by_code).trim().toUpperCase();
         }
       });
 
       const financesByEmail: Record<string, UserFinancialState> = {};
+      const usersWithFinRowSet = new Set<string>();
       const deletedByEmail: Record<string, Set<string>> = {};
       const uidByEmail: Record<string, string> = {};
       const nameByEmail: Record<string, string> = {};
-      const referredByEmail: Record<string, string> = {};
       const signupTimeByEmail: Record<string, number> = {};
+      const legacyRefStateByEmail: Record<string, any> = {};
 
       const getDeletedSetForEmail = (email: string): Set<string> => {
         const clean = email.trim().toLowerCase();
         if (!deletedByEmail[clean]) {
-          deletedByEmail[clean] = getDeletedAccountNumbers(clean);
+          deletedByEmail[clean] = new Set<string>();
         }
         return deletedByEmail[clean];
       };
 
+      // Build deleted accounts & signup metadata strictly from paginated Supabase activities
       if (Array.isArray(actRows)) {
         actRows.forEach((act: any) => {
           const actEmail = String(act?.user_email || '').trim().toLowerCase();
-          if (actEmail && act?.metadata?.referredByCode) {
+          if (!actEmail) return;
+          if (!referredByEmail[actEmail] && act?.metadata?.referredByCode) {
             referredByEmail[actEmail] = String(act.metadata.referredByCode).trim().toUpperCase();
           }
           if (
-            actEmail &&
             (act?.activity_type === 'REGISTRATION' || act?.activity_type === 'SIGNUP') &&
-            act?.created_at
+            act?.created_at &&
+            !signupTimeByEmail[actEmail]
           ) {
             const ts = new Date(act.created_at).getTime();
             if (Number.isFinite(ts) && ts > 0) {
               signupTimeByEmail[actEmail] = ts;
             }
           }
-          if (act && act.activity_type === 'ACCOUNT_DELETED' && !act.metadata?.silent) {
+          if (act?.activity_type === 'ACCOUNT_DELETED' && !act.metadata?.silent) {
             const accNum = act.metadata?.accountNumber;
-            if (accNum && actEmail) {
+            if (accNum) {
               getDeletedSetForEmail(actEmail).add(String(accNum));
-              markAccountDeletedLocally(actEmail, String(accNum));
             }
           }
-        });
-      }
-
-      const adminEmailsSet = new Set<string>();
-      if (Array.isArray(usersRows)) {
-        usersRows.forEach((row: any) => {
-          if (row?.email && row?.role === 'admin') {
-            adminEmailsSet.add(String(row.email).trim().toLowerCase());
+          if (
+            act?.activity_type === 'STATE_REFERRALS' &&
+            act?.metadata?.data &&
+            !legacyRefStateByEmail[actEmail]
+          ) {
+            legacyRefStateByEmail[actEmail] = act.metadata.data;
           }
         });
       }
 
       if (Array.isArray(finRows)) {
         finRows.forEach((r: any) => {
-          const emailKey = (r.user_email || r.user_key || '').trim().toLowerCase();
+          const rawUserEmail = String(r?.user_email || '').trim().toLowerCase();
+          const rawUserKey = String(r?.user_key || '').trim().toLowerCase();
+          const emailKey = rawUserEmail.includes('@')
+            ? rawUserEmail
+            : emailByUid[rawUserKey] || (rawUserKey.includes('@') ? rawUserKey : '');
           if (!emailKey) return;
+
+          usersWithFinRowSet.add(emailKey);
 
           if (this.isValidUuid(r.user_key)) {
             uidByEmail[emailKey] = r.user_key.trim();
@@ -1105,7 +1155,6 @@ class SupabaseService {
           }
 
           const canonicalEmail = emailKey;
-
           const userDeletedSet = getDeletedSetForEmail(canonicalEmail);
           const existing = financesByEmail[canonicalEmail];
           const incomingAccounts: TradingAccount[] = (Array.isArray(r.accounts) ? r.accounts : []).filter(
@@ -1117,7 +1166,8 @@ class SupabaseService {
             : sanitizeRealTransactions(
                 Array.isArray(r.transactions) ? r.transactions : []
               );
-          const incomingUpdated = r.last_updated ? new Date(r.last_updated).getTime() : Date.now();
+          const parsedUpdated = r.last_updated ? new Date(r.last_updated).getTime() : 0;
+          const incomingUpdated = Number.isFinite(parsedUpdated) && parsedUpdated > 0 ? parsedUpdated : 0;
           const incomingWallet = Number(r.wallet_balance || 0);
 
           if (!existing) {
@@ -1130,7 +1180,6 @@ class SupabaseService {
             };
             financesByEmail[canonicalEmail] = state;
           } else {
-            // Merge non-deleted accounts and transactions across rows so no account is ever lost or overwritten by a $0 skeleton
             const mergedAccMap = new Map<string, TradingAccount>();
             incomingAccounts.forEach((acc) => {
               const k = acc.accountNumber || acc.id;
@@ -1172,7 +1221,8 @@ class SupabaseService {
         });
       }
 
-      // Also merge any DEPOSIT or ACCOUNT_CREATED records from user_activities so no deposit or live account is ever missed
+      // Merge any DEPOSIT records from paginated user_activities (beyond vtm_user_finances 100-tx slice),
+      // and recover accounts ONLY for users with no vtm_user_finances row (never resurrect deleted accounts).
       if (Array.isArray(actRows)) {
         actRows.forEach((act: any) => {
           if (!act || !act.user_email) return;
@@ -1185,12 +1235,13 @@ class SupabaseService {
           }
 
           if (!financesByEmail[canonicalEmail]) {
+            const actCreatedMs = act.created_at ? new Date(act.created_at).getTime() : 0;
             financesByEmail[canonicalEmail] = {
               walletBalance: 0,
               accounts: [],
               selectedAccountId: null,
               transactions: [],
-              lastUpdated: act.created_at ? new Date(act.created_at).getTime() : Date.now(),
+              lastUpdated: Number.isFinite(actCreatedMs) ? actCreatedMs : 0,
             };
           }
 
@@ -1223,7 +1274,8 @@ class SupabaseService {
                   ? 'PENDING'
                   : 'COMPLETED';
               const targetAcc = String(meta.targetAccount || 'VTM Wallet').trim();
-              const actTs = act.created_at ? new Date(act.created_at).getTime() : Date.now();
+              const parsedActTs = act.created_at ? new Date(act.created_at).getTime() : 0;
+              const actTs = Number.isFinite(parsedActTs) ? parsedActTs : 0;
 
               const actKeys = [
                 meta.id,
@@ -1270,8 +1322,6 @@ class SupabaseService {
                 return c.replace(/^account\s*#?/i, '').trim();
               };
 
-              // Do not synthesize a phantom 'Instant Deposit' (or unverified echo without method/receipt)
-              // when fin.transactions already contains a verified deposit of the same amount & target within 10 minutes.
               const isUnverifiedEcho =
                 !meta.method ||
                 /^Instant Deposit$/i.test(String(inferredMethod)) ||
@@ -1296,7 +1346,7 @@ class SupabaseService {
                 fin.transactions = [
                   ...(fin.transactions || []),
                   {
-                    id: meta.id || act.id || `tx-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                    id: String(meta.id || act.id || `tx-${ref}`),
                     type: 'DEPOSIT',
                     method: inferredMethod,
                     amount: amt,
@@ -1343,6 +1393,7 @@ class SupabaseService {
               }
             }
           } else if (
+            !usersWithFinRowSet.has(canonicalEmail) &&
             (act.activity_type === 'ACCOUNT_CREATED' || act.activity_type === 'OPEN_ACCOUNT') &&
             meta.accountNumber &&
             !adminEmailsSet.has(canonicalEmail)
@@ -1352,6 +1403,7 @@ class SupabaseService {
               const hasAcc = fin.accounts.some((a) => a.accountNumber === accNum);
               if (!hasAcc) {
                 const isDemo = String(meta.type || '').toLowerCase() === 'demo';
+                const parsedCreated = act.created_at ? new Date(act.created_at).getTime() : 0;
                 fin.accounts.push({
                   id: `acc-${accNum}`,
                   accountNumber: accNum,
@@ -1365,7 +1417,7 @@ class SupabaseService {
                   marginLevel: 0,
                   currency: meta.currency || 'USD',
                   leverage: meta.leverage || '1:500',
-                  createdAt: act.created_at ? new Date(act.created_at).getTime() : Date.now(),
+                  createdAt: Number.isFinite(parsedCreated) ? parsedCreated : 0,
                 });
               }
             }
@@ -1409,7 +1461,7 @@ class SupabaseService {
 
           const rowCreatedAt = row.created_at
             ? new Date(row.created_at).getTime()
-            : signupTimeByEmail[canonicalEmail] || Date.now();
+            : signupTimeByEmail[canonicalEmail] || 0;
 
           usersMap.set(canonicalEmail, {
             id: resolvedUid,
@@ -1422,7 +1474,7 @@ class SupabaseService {
             accountNumber: row.account_number || '27330648',
             role: safeRole,
             isLoggedIn: false,
-            createdAt: rowCreatedAt,
+            createdAt: Number.isFinite(rowCreatedAt) ? rowCreatedAt : 0,
             referredByCode: resolvedRefCode,
           });
         });
@@ -1439,7 +1491,7 @@ class SupabaseService {
           const firstAccNum =
             fin?.accounts?.find((a) => a.type === 'Live')?.accountNumber ||
             fin?.accounts?.[0]?.accountNumber ||
-            String(Math.floor(10000000 + Math.random() * 90000000));
+            '27330648';
           usersMap.set(canonicalEmail, {
             id: resolvedUid,
             name: nameByEmail[canonicalEmail] || canonicalEmail.split('@')[0],
@@ -1451,7 +1503,7 @@ class SupabaseService {
             accountNumber: firstAccNum,
             role: adminEmailsSet.has(canonicalEmail) ? 'admin' : 'normal',
             isLoggedIn: false,
-            createdAt: signupTimeByEmail[canonicalEmail] || fin?.lastUpdated || Date.now(),
+            createdAt: signupTimeByEmail[canonicalEmail] || fin?.lastUpdated || 0,
             referredByCode: referredByEmail[canonicalEmail] || undefined,
           });
         }
@@ -1463,71 +1515,225 @@ class SupabaseService {
         return (Number.isFinite(tsB) ? tsB : 0) - (Number.isFinite(tsA) ? tsA : 0);
       });
 
-      let openTradesByEmail: Record<string, AdminUserOpenTradeCounts> | undefined;
-      if (cloudStatesFetchedOk && Array.isArray(cloudStateRows)) {
-        const groupedByEmail: Record<string, { tradesData?: any; botsData?: any }> = {};
-        cloudStateRows.forEach((row: any) => {
-          if (!row || !row.user_email || !row.data) return;
-          const canonicalEmail = String(row.user_email).trim().toLowerCase();
-          if (!groupedByEmail[canonicalEmail]) {
-            groupedByEmail[canonicalEmail] = {};
+      // Build open trades counts AND cloud referral state strictly from Supabase tables
+      const groupedByEmail: Record<string, { tradesData?: any; botsData?: any; referralsData?: any }> = {};
+      cloudStateRows.forEach((row: any) => {
+        if (!row || !row.user_email || !row.data) return;
+        const canonicalEmail = String(row.user_email).trim().toLowerCase();
+        if (!groupedByEmail[canonicalEmail]) {
+          groupedByEmail[canonicalEmail] = {};
+        }
+        if (row.state_key === 'STATE_TRADES') {
+          const prev = groupedByEmail[canonicalEmail].tradesData;
+          if (!prev) {
+            groupedByEmail[canonicalEmail].tradesData = row.data;
+          } else {
+            groupedByEmail[canonicalEmail].tradesData = {
+              ...prev,
+              positions: [
+                ...(Array.isArray(prev.positions) ? prev.positions : []),
+                ...(Array.isArray(row.data.positions) ? row.data.positions : []),
+              ],
+              closedTrades: [
+                ...(Array.isArray(prev.closedTrades) ? prev.closedTrades : []),
+                ...(Array.isArray(row.data.closedTrades) ? row.data.closedTrades : []),
+              ],
+            };
           }
-          if (row.state_key === 'STATE_TRADES') {
-            const prev = groupedByEmail[canonicalEmail].tradesData;
-            if (!prev) {
-              groupedByEmail[canonicalEmail].tradesData = row.data;
-            } else {
-              groupedByEmail[canonicalEmail].tradesData = {
-                ...prev,
-                positions: [
-                  ...(Array.isArray(prev.positions) ? prev.positions : []),
-                  ...(Array.isArray(row.data.positions) ? row.data.positions : []),
-                ],
-                closedTrades: [
-                  ...(Array.isArray(prev.closedTrades) ? prev.closedTrades : []),
-                  ...(Array.isArray(row.data.closedTrades) ? row.data.closedTrades : []),
-                ],
-              };
-            }
-          } else if (row.state_key === 'STATE_BOTS') {
-            const prev = groupedByEmail[canonicalEmail].botsData;
-            if (!prev) {
-              groupedByEmail[canonicalEmail].botsData = row.data;
-            } else {
-              groupedByEmail[canonicalEmail].botsData = {
-                ...prev,
-                botTrades: [
-                  ...(Array.isArray(prev.botTrades) ? prev.botTrades : []),
-                  ...(Array.isArray(row.data.botTrades) ? row.data.botTrades : []),
-                ],
-                deletedBotIds: Array.from(
-                  new Set([
-                    ...(Array.isArray(prev.deletedBotIds) ? prev.deletedBotIds : []),
-                    ...(Array.isArray(row.data.deletedBotIds) ? row.data.deletedBotIds : []),
-                  ])
-                ),
-                deletedBotMap: {
-                  ...(prev.deletedBotMap || {}),
-                  ...(row.data.deletedBotMap || {}),
-                },
-              };
-            }
+        } else if (row.state_key === 'STATE_BOTS') {
+          const prev = groupedByEmail[canonicalEmail].botsData;
+          if (!prev) {
+            groupedByEmail[canonicalEmail].botsData = row.data;
+          } else {
+            groupedByEmail[canonicalEmail].botsData = {
+              ...prev,
+              botTrades: [
+                ...(Array.isArray(prev.botTrades) ? prev.botTrades : []),
+                ...(Array.isArray(row.data.botTrades) ? row.data.botTrades : []),
+              ],
+              deletedBotIds: Array.from(
+                new Set([
+                  ...(Array.isArray(prev.deletedBotIds) ? prev.deletedBotIds : []),
+                  ...(Array.isArray(row.data.deletedBotIds) ? row.data.deletedBotIds : []),
+                ])
+              ),
+              deletedBotMap: {
+                ...(prev.deletedBotMap || {}),
+                ...(row.data.deletedBotMap || {}),
+              },
+            };
           }
-        });
+        } else if (row.state_key === 'STATE_REFERRALS') {
+          groupedByEmail[canonicalEmail].referralsData = row.data;
+        }
+      });
 
-        openTradesByEmail = {};
-        Object.entries(groupedByEmail).forEach(([em, entry]) => {
-          openTradesByEmail![em] = extractOpenTradeCountsFromCloudPayloads(
-            entry.tradesData,
-            entry.botsData
-          );
+      const openTradesByEmail: Record<string, AdminUserOpenTradeCounts> = {};
+      Object.entries(groupedByEmail).forEach(([em, entry]) => {
+        openTradesByEmail[em] = extractOpenTradeCountsFromCloudPayloads(
+          entry.tradesData,
+          entry.botsData
+        );
+      });
+
+      // Build authoritative cloudReferralsData from vtm_referrals + STATE_REFERRALS
+      const isTestReferralEntry = (r: { id?: string; name?: string; email?: string }) => {
+        const id = String(r.id || '').toLowerCase();
+        const name = String(r.name || '').toLowerCase();
+        const email = String(r.email || '').trim().toLowerCase();
+        if (!email || !email.includes('@')) return true;
+        if (id.startsWith('ref-sample-') || id.startsWith('ref-sim-') || id.startsWith('ref-test-')) return true;
+        if (
+          name.includes('vip trader') ||
+          name.includes('trader john') ||
+          name.includes('active referral') ||
+          name.includes('sample') ||
+          name.includes('simulate')
+        ) {
+          return true;
+        }
+        if (
+          email.includes('sample') ||
+          email.includes('demo') ||
+          email.includes('@vtm.net') ||
+          email.includes('trader-')
+        ) {
+          return true;
+        }
+        return false;
+      };
+
+      const referralsByMarketerMap: Record<string, Map<string, AdminCloudReferralEntry>> = {};
+      const codesByMarketerSet: Record<string, Set<string>> = {};
+
+      const addMarketerCode = (marketerEmail: string, rawCode?: string | null) => {
+        const code = String(rawCode || '').trim().toUpperCase();
+        if (!code || code === 'VTM-GLOBAL') return;
+        if (!codesByMarketerSet[marketerEmail]) {
+          codesByMarketerSet[marketerEmail] = new Set<string>();
+        }
+        if (code.startsWith('VTM-') && code.length >= 7) {
+          codesByMarketerSet[marketerEmail].add(code);
+        } else {
+          const digits = code.replace(/\D/g, '');
+          if (digits.length >= 4) {
+            codesByMarketerSet[marketerEmail].add(`VTM-${digits.slice(-6)}`);
+          }
+        }
+      };
+
+      const upsertCloudRef = (marketerEmail: string, entry: AdminCloudReferralEntry) => {
+        if (!marketerEmail || !entry.referredEmail || entry.referredEmail === marketerEmail) return;
+        if (isTestReferralEntry({ id: entry.id, name: entry.referredName, email: entry.referredEmail })) {
+          return;
+        }
+        if (!referralsByMarketerMap[marketerEmail]) {
+          referralsByMarketerMap[marketerEmail] = new Map<string, AdminCloudReferralEntry>();
+        }
+        const prev = referralsByMarketerMap[marketerEmail].get(entry.referredEmail);
+        if (!prev) {
+          referralsByMarketerMap[marketerEmail].set(entry.referredEmail, entry);
+        } else {
+          const bestDep = Math.max(prev.totalDepositedUsd, entry.totalDepositedUsd);
+          referralsByMarketerMap[marketerEmail].set(entry.referredEmail, {
+            ...prev,
+            referrerCode: prev.referrerCode || entry.referrerCode,
+            referredName:
+              prev.referredName && prev.referredName !== 'Referred Trader'
+                ? prev.referredName
+                : entry.referredName,
+            referredAccountNumber:
+              prev.referredAccountNumber && prev.referredAccountNumber !== '8842-1001'
+                ? prev.referredAccountNumber
+                : entry.referredAccountNumber,
+            totalDepositedUsd: Number(bestDep.toFixed(2)),
+            totalCommissionUsd: Number((bestDep * 0.05).toFixed(2)),
+            createdAt:
+              prev.createdAt && entry.createdAt
+                ? Math.min(prev.createdAt, entry.createdAt)
+                : prev.createdAt || entry.createdAt,
+          });
+        }
+      };
+
+      // 1) Rows from vtm_referrals table
+      referralRows.forEach((row: any) => {
+        const mEmail = String(row?.referrer_email || '').trim().toLowerCase();
+        const rEmail = String(row?.referred_email || '').trim().toLowerCase();
+        if (!mEmail || !rEmail) return;
+        const rCode = String(row?.referrer_code || '').trim().toUpperCase();
+        addMarketerCode(mEmail, rCode);
+        const parsedTs = row?.created_at ? new Date(row.created_at).getTime() : 0;
+        const depUsd = Number(Number(row?.total_deposited_usd || 0).toFixed(2));
+        upsertCloudRef(mEmail, {
+          id: String(row?.id || `ref-${rEmail}`),
+          referrerEmail: mEmail,
+          referrerCode: rCode,
+          referredEmail: rEmail,
+          referredName: String(row?.referred_name || rEmail.split('@')[0] || 'Referred Trader'),
+          referredAccountNumber: String(row?.referred_account_number || 'N/A'),
+          totalDepositedUsd: depUsd,
+          totalCommissionUsd: Number((depUsd * 0.05).toFixed(2)),
+          createdAt: Number.isFinite(parsedTs) ? parsedTs : 0,
         });
-      }
+      });
+
+      // 2) Rows from vtm_cloud_states (STATE_REFERRALS) + legacy user_activities STATE_REFERRALS
+      const allCloudRefStates: Array<[string, any]> = [];
+      Object.entries(groupedByEmail).forEach(([em, entry]) => {
+        if (entry.referralsData) allCloudRefStates.push([em, entry.referralsData]);
+      });
+      Object.entries(legacyRefStateByEmail).forEach(([em, data]) => {
+        if (!groupedByEmail[em]?.referralsData && data) {
+          allCloudRefStates.push([em, data]);
+        }
+      });
+
+      allCloudRefStates.forEach(([mEmail, stateData]) => {
+        if (!stateData || typeof stateData !== 'object') return;
+        addMarketerCode(mEmail, stateData.referralCode);
+        if (Array.isArray(stateData.referrals)) {
+          stateData.referrals.forEach((r: any) => {
+            const rEmail = String(r?.referredEmail || '').trim().toLowerCase();
+            if (!rEmail) return;
+            const rCode = String(r?.referrerCode || stateData.referralCode || '').trim().toUpperCase();
+            addMarketerCode(mEmail, rCode);
+            const depUsd = Number(Number(r?.totalDepositedUsd || 0).toFixed(2));
+            upsertCloudRef(mEmail, {
+              id: String(r?.id || `ref-${rEmail}`),
+              referrerEmail: mEmail,
+              referrerCode: rCode,
+              referredEmail: rEmail,
+              referredName: String(r?.referredName || rEmail.split('@')[0] || 'Referred Trader'),
+              referredAccountNumber: String(r?.referredAccountNumber || 'N/A'),
+              totalDepositedUsd: depUsd,
+              totalCommissionUsd: Number((depUsd * 0.05).toFixed(2)),
+              createdAt: Number(r?.createdAt) || 0,
+            });
+          });
+        }
+      });
+
+      const referralsByMarketer: Record<string, AdminCloudReferralEntry[]> = {};
+      Object.entries(referralsByMarketerMap).forEach(([em, map]) => {
+        referralsByMarketer[em] = Array.from(map.values()).sort(
+          (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
+        );
+      });
+      const codesByMarketer: Record<string, string[]> = {};
+      Object.entries(codesByMarketerSet).forEach(([em, set]) => {
+        codesByMarketer[em] = Array.from(set);
+      });
 
       return {
         users: sortedUsers,
         financesByEmail,
         openTradesByEmail,
+        cloudReferralsData: {
+          referralsByMarketer,
+          codesByMarketer,
+          referredByEmail,
+        },
       };
     } catch (e) {
       console.warn('Failed to fetch all platform users and finances from Supabase', e);

@@ -48,6 +48,8 @@ import {
   isAdminUser,
   replaceLocalRegistryWithSupabase,
   adminResolveCryptoDeposit,
+  getAdminCloudReferralsSnapshot,
+  AdminCloudReferralsSnapshot,
 } from '../utils/financialStorage';
 import { supabaseService } from '../services/supabaseService';
 
@@ -126,6 +128,8 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
   const [copiedCryptoTxKey, setCopiedCryptoTxKey] = useState<string | null>(null);
 
   const [cloudSyncWarning, setCloudSyncWarning] = useState<string | null>(null);
+  const [cloudReferralsSnapshot, setCloudReferralsSnapshot] = useState<AdminCloudReferralsSnapshot | null>(null);
+  const [hasSyncedCloudOnce, setHasSyncedCloudOnce] = useState(false);
 
   const loadLocalAdminMetrics = useCallback(() => {
     const metrics = getAllPlatformUsersWithMetrics();
@@ -134,6 +138,7 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
     setDepositsData(deposits);
     const txObj = getAllPlatformTransactions();
     setAllTransactions(txObj.transactions);
+    setCloudReferralsSnapshot(getAdminCloudReferralsSnapshot());
     return metrics;
   }, []);
 
@@ -182,7 +187,8 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
         replaceLocalRegistryWithSupabase(
           cloudData.users,
           cloudData.financesByEmail,
-          cloudData.openTradesByEmail
+          cloudData.openTradesByEmail,
+          cloudData.cloudReferralsData
         );
         setCloudSyncWarning(null);
       } else {
@@ -197,6 +203,7 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
       );
     } finally {
       const updatedMetrics = loadLocalAdminMetrics();
+      setHasSyncedCloudOnce(true);
       setIsSyncingCloud(false);
 
       const currentSelected = selectedUserEmailRef.current;
@@ -214,8 +221,10 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
   }, [loadLocalAdminMetrics, handleSelectUserForEdit]);
 
   useEffect(() => {
-    if (!isOpen) return;
-    loadLocalAdminMetrics();
+    if (!isOpen) {
+      setHasSyncedCloudOnce(false);
+      return;
+    }
     syncFromSupabaseCloud();
     const handleFocus = () => {
       syncFromSupabaseCloud();
@@ -230,7 +239,7 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
       clearInterval(interval);
       window.removeEventListener('focus', handleFocus);
     };
-  }, [isOpen, loadLocalAdminMetrics, syncFromSupabaseCloud]);
+  }, [isOpen, syncFromSupabaseCloud]);
 
   // Create a new Live Trading Account for the selected user immediately
   const handleAddLiveAccountForUser = () => {
@@ -774,26 +783,48 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
     };
   }, [userMetrics]);
 
-  // Marketers-Only Referral Analytics (Strictly Marketers & their referred users + deposits)
+  // Marketers-Only Referral Analytics (Strictly Marketers & their referred users + deposits from Supabase)
   const marketersReferralsData = useMemo(() => {
     const marketers = userMetrics.filter((m) => m.user.role === 'marketer');
     const rate = getUsdKesRate();
+    const metricsByEmail = new Map<string, PlatformUserMetric>();
+    userMetrics.forEach((um) => {
+      if (um?.user?.email) {
+        metricsByEmail.set(um.user.email.trim().toLowerCase(), um);
+      }
+    });
+
+    const normalizeRefCode = (val?: string | null): string | null => {
+      if (!val || !String(val).trim()) return null;
+      const upper = String(val).trim().toUpperCase();
+      if (upper === 'VTM-GLOBAL') return null;
+      if (upper.startsWith('VTM-') && upper.length >= 7) return upper;
+      const digits = upper.replace(/\D/g, '');
+      if (digits.length >= 4) return `VTM-${digits.slice(-6)}`;
+      return null;
+    };
 
     const marketerRows = marketers.map((m) => {
-      const liveAccNums = (m.accounts || []).map((a) => a.accountNumber).filter(Boolean);
-      const acceptedCodes = referralService.getAcceptedReferralCodes(
-        m.user.email,
-        m.user.accountNumber,
-        liveAccNums
+      const cleanMarketerEmail = (m.user.email || '').trim().toLowerCase();
+      const primaryCode = referralService.getReferralCode(
+        cleanMarketerEmail,
+        m.user.accountNumber
       );
-      const acceptedCodeSet = new Set(acceptedCodes.map((c) => c.trim().toUpperCase()));
-      const state = referralService.getReferralState(
-        m.user.email,
-        m.user.accountNumber,
-        liveAccNums
+      const referralLink = referralService.getReferralLink(primaryCode);
+
+      const acceptedCodeSet = new Set<string>();
+      const pushCode = (raw?: string | null) => {
+        const c = normalizeRefCode(raw);
+        if (c) acceptedCodeSet.add(c);
+      };
+      pushCode(primaryCode);
+      pushCode(m.user.accountNumber);
+      (m.accounts || []).forEach((a) => pushCode(a?.accountNumber));
+      (cloudReferralsSnapshot?.codesByMarketer?.[cleanMarketerEmail] || []).forEach((c) =>
+        pushCode(c)
       );
 
-      // Merge referrals stored in referralService state + any registered user whose referredByCode matches this marketer
+      // Merge referrals stored in Supabase (vtm_referrals + STATE_REFERRALS) + registered users whose Supabase referredByCode matches this marketer
       const mergedReferralsMap = new Map<
         string,
         {
@@ -807,17 +838,16 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
         }
       >();
 
-      (state.referrals || []).forEach((ref) => {
-        const key = (ref.referredEmail || ref.id || '').toLowerCase();
-        if (!key) return;
-        const matchedMetric = userMetrics.find(
-          (u) => u.user.email.toLowerCase() === (ref.referredEmail || '').toLowerCase()
-        );
-        // If user exists in platform database, strictly verify their referredByCode matches one of this marketer's codes
+      const cloudRefs = cloudReferralsSnapshot?.referralsByMarketer?.[cleanMarketerEmail] || [];
+      cloudRefs.forEach((ref) => {
+        const refEmail = (ref.referredEmail || '').trim().toLowerCase();
+        if (!refEmail || refEmail === cleanMarketerEmail) return;
+        const matchedMetric = metricsByEmail.get(refEmail);
+        // If user exists in platform database, strictly verify their referredByCode does not point to a different marketer
         if (matchedMetric) {
           const verifiedRefCode = (
             matchedMetric.user.referredByCode ||
-            referralService.getReferredByCodeForUser(matchedMetric.user.email) ||
+            cloudReferralsSnapshot?.referredByEmail?.[refEmail] ||
             ''
           )
             .trim()
@@ -830,13 +860,14 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
           ? Number(matchedMetric.totalDepositedUsd || 0)
           : Number(ref.totalDepositedUsd || 0);
         const commissionUsd = Number((actualDepositedUsd * 0.05).toFixed(2));
-        const joinedTs = matchedMetric?.user.createdAt || ref.createdAt || Date.now();
-        mergedReferralsMap.set(key, {
+        const rawTs = matchedMetric?.user.createdAt || ref.createdAt || 0;
+        const joinedTs = Number.isFinite(Number(rawTs)) && Number(rawTs) > 0 ? Number(rawTs) : 0;
+        mergedReferralsMap.set(refEmail, {
           id: ref.id,
           name: matchedMetric?.user.name || ref.referredName || 'Referred Trader',
-          email: ref.referredEmail || matchedMetric?.user.email || '',
+          email: refEmail,
           accountNumber: matchedMetric?.user.accountNumber || ref.referredAccountNumber || 'N/A',
-          joinedAt: new Date(joinedTs).toISOString(),
+          joinedAt: joinedTs > 0 ? new Date(joinedTs).toISOString() : new Date(0).toISOString(),
           totalDepositedUsd: Number(actualDepositedUsd.toFixed(2)),
           commissionUsd,
         });
@@ -844,27 +875,30 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
 
       // Also check all platform users who signed up with any of this marketer's referral codes
       userMetrics.forEach((um) => {
-        if (um.user.email.toLowerCase() === m.user.email.toLowerCase()) return;
+        const umEmail = (um.user.email || '').trim().toLowerCase();
+        if (!umEmail || umEmail === cleanMarketerEmail) return;
         const userRefCode = (
           um.user.referredByCode ||
-          referralService.getReferredByCodeForUser(um.user.email) ||
+          cloudReferralsSnapshot?.referredByEmail?.[umEmail] ||
           ''
         )
           .trim()
           .toUpperCase();
 
         if (userRefCode && acceptedCodeSet.has(userRefCode)) {
-          const key = um.user.email.toLowerCase();
-          const existing = mergedReferralsMap.get(key);
+          const existing = mergedReferralsMap.get(umEmail);
           const actualDepositedUsd = Number(um.totalDepositedUsd || 0);
           const commissionUsd = Number((actualDepositedUsd * 0.05).toFixed(2));
-          const joinedTs = um.user.createdAt || (existing?.joinedAt ? new Date(existing.joinedAt).getTime() : Date.now());
-          mergedReferralsMap.set(key, {
+          const rawTs =
+            um.user.createdAt ||
+            (existing?.joinedAt ? new Date(existing.joinedAt).getTime() : 0);
+          const joinedTs = Number.isFinite(Number(rawTs)) && Number(rawTs) > 0 ? Number(rawTs) : 0;
+          mergedReferralsMap.set(umEmail, {
             id: existing?.id || `ref-${um.user.id}`,
             name: um.user.name || existing?.name || 'Referred Trader',
             email: um.user.email,
             accountNumber: um.user.accountNumber || existing?.accountNumber || 'N/A',
-            joinedAt: new Date(joinedTs).toISOString(),
+            joinedAt: joinedTs > 0 ? new Date(joinedTs).toISOString() : new Date(0).toISOString(),
             totalDepositedUsd: Number(actualDepositedUsd.toFixed(2)),
             commissionUsd,
           });
@@ -886,8 +920,8 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
 
       return {
         marketer: m.user,
-        referralCode: state.referralCode,
-        referralLink: state.referralLink,
+        referralCode: primaryCode,
+        referralLink,
         referralsList,
         totalReferralsCount,
         totalReferralsDepositedUsd,
@@ -931,7 +965,7 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
       totalMarketerReferralDepositsKes,
       totalMarketerCommissionsUsd,
     };
-  }, [userMetrics, searchQuery]);
+  }, [userMetrics, cloudReferralsSnapshot, searchQuery]);
 
   if (!isOpen) return null;
 
@@ -1093,12 +1127,18 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
               <Users className={`w-4 h-4 ${mutedText}`} />
             </div>
             <div className="text-2xl sm:text-3xl font-semibold font-mono tabular-nums tracking-tight">
-              {platformStats.totalUsers}
+              {hasSyncedCloudOnce ? platformStats.totalUsers : '—'}
             </div>
             <div className={`mt-2 flex flex-wrap items-center gap-1.5 text-xs ${mutedText}`}>
-              <span>{platformStats.marketersCount} Marketers</span>
-              <span aria-hidden="true">·</span>
-              <span>{platformStats.tradersCount} Retail Traders</span>
+              {hasSyncedCloudOnce ? (
+                <>
+                  <span>{platformStats.marketersCount} Marketers</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{platformStats.tradersCount} Retail Traders</span>
+                </>
+              ) : (
+                <span>Syncing live database...</span>
+              )}
             </div>
           </div>
 
@@ -1114,16 +1154,24 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
               <ArrowDownLeft className="w-4 h-4 text-emerald-500" />
             </div>
             <div className="text-2xl sm:text-3xl font-semibold font-mono tabular-nums tracking-tight text-emerald-600 dark:text-emerald-400">
-              ${depositsData.totalDepositedUsd.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+              {hasSyncedCloudOnce
+                ? `$${depositsData.totalDepositedUsd.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+                : '—'}
             </div>
             <div className={`mt-2 flex flex-wrap items-center gap-1.5 text-xs font-mono tabular-nums ${mutedText}`}>
-              <span>
-                KES {depositsData.totalDepositedKes.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span className="font-sans">
-                {depositsData.deposits.filter((d) => d.status === 'COMPLETED').length} completed
-              </span>
+              {hasSyncedCloudOnce ? (
+                <>
+                  <span>
+                    KES {depositsData.totalDepositedKes.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-sans">
+                    {depositsData.deposits.filter((d) => d.status === 'COMPLETED').length} completed
+                  </span>
+                </>
+              ) : (
+                <span className="font-sans">Syncing live database...</span>
+              )}
             </div>
           </div>
 
@@ -1139,14 +1187,20 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
               <Gift className="w-4 h-4 text-amber-500" />
             </div>
             <div className="text-2xl sm:text-3xl font-semibold font-mono tabular-nums tracking-tight text-amber-500">
-              {marketersReferralsData.totalMarketerReferrals}
+              {hasSyncedCloudOnce ? marketersReferralsData.totalMarketerReferrals : '—'}
             </div>
             <div className={`mt-2 flex flex-wrap items-center gap-1.5 text-xs font-mono tabular-nums ${mutedText}`}>
-              <span className="text-emerald-500 font-semibold">
-                ${marketersReferralsData.totalMarketerReferralDepositsUsd.toLocaleString('en-US', { minimumFractionDigits: 2 })} deposited
-              </span>
-              <span aria-hidden="true">·</span>
-              <span className="font-sans">{marketersReferralsData.allMarketersCount} Marketers</span>
+              {hasSyncedCloudOnce ? (
+                <>
+                  <span className="text-emerald-500 font-semibold">
+                    ${marketersReferralsData.totalMarketerReferralDepositsUsd.toLocaleString('en-US', { minimumFractionDigits: 2 })} deposited
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-sans">{marketersReferralsData.allMarketersCount} Marketers</span>
+                </>
+              ) : (
+                <span className="font-sans">Syncing live database...</span>
+              )}
             </div>
           </div>
 
@@ -1162,10 +1216,10 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
               <Hash className="w-4 h-4 text-sky-500" />
             </div>
             <div className="text-2xl sm:text-3xl font-semibold font-mono tabular-nums tracking-tight">
-              {platformStats.totalLiveAccountsCount}
+              {hasSyncedCloudOnce ? platformStats.totalLiveAccountsCount : '—'}
             </div>
             <div className={`mt-2 flex items-center gap-2 text-xs ${mutedText}`}>
-              <span>Active live accounts opened</span>
+              <span>{hasSyncedCloudOnce ? 'Active live accounts opened' : 'Syncing live database...'}</span>
             </div>
           </div>
 
@@ -1181,10 +1235,14 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
               <Layers className="w-4 h-4 text-purple-500" />
             </div>
             <div className="text-2xl sm:text-3xl font-semibold font-mono tabular-nums tracking-tight">
-              {platformStats.totalDemoAccountsCount}
+              {hasSyncedCloudOnce ? platformStats.totalDemoAccountsCount : '—'}
             </div>
             <div className={`mt-2 flex flex-wrap items-center gap-1.5 text-xs ${mutedText}`}>
-              <span>{platformStats.usersWithDemoCount} users with active demo</span>
+              <span>
+                {hasSyncedCloudOnce
+                  ? `${platformStats.usersWithDemoCount} users with active demo`
+                  : 'Syncing live database...'}
+              </span>
             </div>
           </div>
 
@@ -1200,12 +1258,18 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
               <Activity className="w-4 h-4 text-[#E51937]" />
             </div>
             <div className="text-2xl sm:text-3xl font-semibold font-mono tabular-nums tracking-tight">
-              {platformStats.totalOpenTradesCount}
+              {hasSyncedCloudOnce ? platformStats.totalOpenTradesCount : '—'}
             </div>
             <div className={`mt-2 flex flex-wrap items-center gap-1.5 text-xs font-mono tabular-nums ${mutedText}`}>
-              <span>{platformStats.totalOpenManualTradesCount} manual</span>
-              <span aria-hidden="true">·</span>
-              <span>{platformStats.totalOpenBotTradesCount} bot</span>
+              {hasSyncedCloudOnce ? (
+                <>
+                  <span>{platformStats.totalOpenManualTradesCount} manual</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{platformStats.totalOpenBotTradesCount} bot</span>
+                </>
+              ) : (
+                <span className="font-sans">Syncing live database...</span>
+              )}
             </div>
           </div>
         </section>

@@ -1042,11 +1042,30 @@ export function registerNewUser(
  * existing valid users when Supabase is quota-restricted or offline.
  */
 const ADMIN_OPEN_TRADES_CACHE_KEY = 'vtm_admin_open_trades_map';
+const ADMIN_CLOUD_REFERRALS_CACHE_KEY = 'vtm_admin_cloud_referrals_map';
 
 export interface AdminUserOpenTradeCounts {
   manual: number;
   bot: number;
   total: number;
+}
+
+export interface AdminCloudReferralEntry {
+  id: string;
+  referrerEmail: string;
+  referrerCode: string;
+  referredEmail: string;
+  referredName: string;
+  referredAccountNumber: string;
+  totalDepositedUsd: number;
+  totalCommissionUsd: number;
+  createdAt: number;
+}
+
+export interface AdminCloudReferralsSnapshot {
+  referralsByMarketer: Record<string, AdminCloudReferralEntry[]>;
+  codesByMarketer: Record<string, string[]>;
+  referredByEmail: Record<string, string>;
 }
 
 export function extractOpenTradeCountsFromCloudPayloads(
@@ -1171,10 +1190,39 @@ export function getAdminOpenTradesForUser(email?: string | null): AdminUserOpenT
   }
 }
 
+export function saveAdminCloudReferralsSnapshot(
+  snapshot: AdminCloudReferralsSnapshot
+): void {
+  try {
+    localStorage.setItem(ADMIN_CLOUD_REFERRALS_CACHE_KEY, JSON.stringify(snapshot || {}));
+  } catch {
+    // ignore
+  }
+}
+
+export function getAdminCloudReferralsSnapshot(): AdminCloudReferralsSnapshot | null {
+  try {
+    const raw = localStorage.getItem(ADMIN_CLOUD_REFERRALS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return {
+        referralsByMarketer: parsed.referralsByMarketer || {},
+        codesByMarketer: parsed.codesByMarketer || {},
+        referredByEmail: parsed.referredByEmail || {},
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function replaceLocalRegistryWithSupabase(
   cloudUsers: UserAuthProfile[],
   financesByEmail: Record<string, UserFinancialState>,
-  openTradesByEmail?: Record<string, AdminUserOpenTradeCounts>
+  openTradesByEmail?: Record<string, AdminUserOpenTradeCounts>,
+  cloudReferralsData?: AdminCloudReferralsSnapshot
 ): void {
   try {
     const existingRegistry = ensureDefaultPlatformRegistry();
@@ -1186,7 +1234,6 @@ export function replaceLocalRegistryWithSupabase(
       if (!isValidUserUid(u.id)) return;
 
       const prev = existingRegistry[cleanEmail];
-      const verifiedLocalRefCode = localStorage.getItem(`vtm_user_referred_by_${cleanEmail}`) || undefined;
       const resolvedCreatedAt =
         u.createdAt && u.createdAt !== 1790400000000
           ? u.createdAt
@@ -1196,6 +1243,8 @@ export function replaceLocalRegistryWithSupabase(
       const authoritativeRole: 'admin' | 'marketer' | 'normal' =
         u.role === 'admin' ? 'admin' : u.role === 'marketer' ? 'marketer' : 'normal';
 
+      const cloudRefCode = cloudReferralsData?.referredByEmail?.[cleanEmail];
+
       const profile: UserAuthProfile = {
         ...(prev || {}),
         ...u,
@@ -1204,7 +1253,7 @@ export function replaceLocalRegistryWithSupabase(
         name: u.name || prev?.name || cleanEmail.split('@')[0],
         role: authoritativeRole,
         createdAt: resolvedCreatedAt,
-        referredByCode: u.referredByCode || verifiedLocalRefCode || undefined,
+        referredByCode: u.referredByCode || cloudRefCode || undefined,
         isLoggedIn: true,
       };
       newRegistry[cleanEmail] = profile;
@@ -1244,6 +1293,9 @@ export function replaceLocalRegistryWithSupabase(
 
     if (openTradesByEmail && typeof openTradesByEmail === 'object') {
       saveAdminOpenTradesMap(openTradesByEmail);
+    }
+    if (cloudReferralsData && typeof cloudReferralsData === 'object') {
+      saveAdminCloudReferralsSnapshot(cloudReferralsData);
     }
   } catch (e) {
     console.warn('Failed to merge local registry with Supabase users:', e);
@@ -1395,6 +1447,7 @@ export interface PlatformUserMetric {
   accountsBalance: number;
   accountsCount: number;
   demoAccountsCount: number;
+  accounts?: TradingAccount[];
   openManualTradesCount: number;
   openBotTradesCount: number;
   openTradesCount: number;
@@ -1698,6 +1751,7 @@ export function getAllPlatformDeposits(): {
   const USD_KES = getUsdKesRate();
 
   users.forEach((u) => {
+    const cleanEmail = (u.email || u.id || 'trader').trim().toLowerCase();
     const finances = loadUserFinancials(u);
     const txs = sanitizeRealTransactions(finances?.transactions);
 
@@ -1711,9 +1765,11 @@ export function getAllPlatformDeposits(): {
             (tx as any).referenceId ||
             `VTM-DEP-${String(tx.id || '').slice(-6).toUpperCase()}`
         ).trim();
-        if (seenIds.has(txIdKey) || (primaryRef && seenIds.has(`ref:${primaryRef}`))) return;
-        seenIds.add(txIdKey);
-        if (primaryRef) seenIds.add(`ref:${primaryRef}`);
+        const scopedIdKey = `${cleanEmail}|${txIdKey}`;
+        const scopedRefKey = primaryRef ? `${cleanEmail}|ref:${primaryRef}` : '';
+        if (seenIds.has(scopedIdKey) || (scopedRefKey && seenIds.has(scopedRefKey))) return;
+        seenIds.add(scopedIdKey);
+        if (scopedRefKey) seenIds.add(scopedRefKey);
 
         const amt = Math.abs(Number(tx.amount || 0));
         const rawStatus = String(tx.status || '').toUpperCase();
@@ -1788,6 +1844,7 @@ export function getAllPlatformTransactions(): {
   const WITHDRAW_RATE = getUsdKesWithdrawRate();
 
   users.forEach((u) => {
+    const cleanEmail = (u.email || u.id || 'trader').trim().toLowerCase();
     const finances = loadUserFinancials(u);
     const txs = sanitizeRealTransactions(finances?.transactions);
 
@@ -1799,9 +1856,11 @@ export function getAllPlatformTransactions(): {
           (tx as any).referenceId ||
           `REF-${String(tx.id || '').slice(-8).toUpperCase()}`
       ).trim();
-      if (seenTxKeys.has(txIdKey) || (primaryRef && seenTxKeys.has(`ref:${primaryRef}`))) return;
-      seenTxKeys.add(txIdKey);
-      if (primaryRef) seenTxKeys.add(`ref:${primaryRef}`);
+      const scopedIdKey = `${cleanEmail}|${txIdKey}`;
+      const scopedRefKey = primaryRef ? `${cleanEmail}|ref:${primaryRef}` : '';
+      if (seenTxKeys.has(scopedIdKey) || (scopedRefKey && seenTxKeys.has(scopedRefKey))) return;
+      seenTxKeys.add(scopedIdKey);
+      if (scopedRefKey) seenTxKeys.add(scopedRefKey);
 
       const amt = Math.abs(Number(tx.amount || 0));
       const rawStatus = String(tx.status || '').toUpperCase();
@@ -1915,6 +1974,7 @@ export function getAllPlatformUsersWithMetrics(): PlatformUserMetric[] {
       accountsBalance: Number(accountsBalance.toFixed(2)),
       accountsCount: liveAccounts.length,
       demoAccountsCount: demoAccounts.length,
+      accounts: allAccounts,
       openManualTradesCount: openTrades.manual,
       openBotTradesCount: openTrades.bot,
       openTradesCount: openTrades.total,
@@ -2007,6 +2067,7 @@ export function resolveSearchedUserMetric(rawQuery: string): PlatformUserMetric 
     accountsBalance: Number(accountsBalance.toFixed(2)),
     accountsCount: liveAccounts.length,
     demoAccountsCount: demoAccounts.length,
+    accounts: allAccounts,
     openManualTradesCount: openTrades.manual,
     openBotTradesCount: openTrades.bot,
     openTradesCount: openTrades.total,
