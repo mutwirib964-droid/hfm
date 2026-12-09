@@ -16,6 +16,12 @@ import {
   isValidUuid,
   deterministicUuidFromEmail,
 } from '../../server/supabaseProxy.mjs';
+import {
+  checkAndEnforceDepositAllowed,
+  getDepositSuspensionState,
+  registerDepositInitiation,
+  recordDepositAttemptOutcome,
+} from '../../server/depositSuspension.mjs';
 
 const TV_LIVE_SYMBOLS = {
   // Forex
@@ -1273,9 +1279,14 @@ export async function handler(event) {
     rawPath.includes('deposit-wallets') ||
     body?.action === 'deposit-wallets';
 
+  const isDepositSuspension =
+    rawPath.includes('deposit-suspension') ||
+    body?.action === 'deposit-suspension';
+
   // Detect Payout Withdrawal Sync so it is NEVER confused with a deposit STK push
   const isWithdrawal =
     !isDepositWallets &&
+    !isDepositSuspension &&
     (rawPath.includes('payout-sync') ||
       rawPath.includes('marketer-withdrawal-sync') ||
       rawPath.includes('vtmmarkets/withdrawal') ||
@@ -1293,6 +1304,7 @@ export async function handler(event) {
   // Detect webhook callbacks FIRST so they are never hijacked by isStk or isStatus
   const hasWebhookSignature =
     !isDepositWallets &&
+    !isDepositSuspension &&
     !isWithdrawal &&
     body &&
     typeof body === 'object' &&
@@ -1309,6 +1321,7 @@ export async function handler(event) {
 
   const isCallbackLogs =
     !isDepositWallets &&
+    !isDepositSuspension &&
     (rawPath.includes('mpesa-audit-logs') ||
       rawPath.includes('payhero-callback-logs') ||
       body?.action === 'mpesa-audit-logs' ||
@@ -1316,6 +1329,7 @@ export async function handler(event) {
 
   const isCallback =
     !isDepositWallets &&
+    !isDepositSuspension &&
     !isWithdrawal &&
     !isCallbackLogs &&
     (rawPath.includes('payhero-callback') ||
@@ -1324,6 +1338,7 @@ export async function handler(event) {
 
   const isStatus =
     !isDepositWallets &&
+    !isDepositSuspension &&
     !isWithdrawal &&
     !isCallback &&
     !isCallbackLogs &&
@@ -1338,6 +1353,7 @@ export async function handler(event) {
   // Strictly deposit-only: STK push ONLY runs when explicitly called on STK route
   const isStk =
     !isDepositWallets &&
+    !isDepositSuspension &&
     !isWithdrawal &&
     !isCallback &&
     !isCallbackLogs &&
@@ -1543,6 +1559,15 @@ export async function handler(event) {
         console.warn('[PayHero Netlify Callback] Supabase persistence warning:', sbErr?.message);
       }
 
+      if (normalizedStatus === 'COMPLETED' || normalizedStatus === 'FAILED') {
+        await recordDepositAttemptOutcome({
+          keys: keysToStore,
+          fallbackEmail: resolvedExternalRef,
+          outcome: normalizedStatus,
+          eventTimeMs: nowTs,
+        });
+      }
+
       return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ success: true, received: true }) };
     } catch (err) {
       console.error('[PayHero Netlify Callback Error]', err);
@@ -1599,6 +1624,32 @@ export async function handler(event) {
         },
       }),
     };
+  }
+
+  // 0d. Authenticated Deposit Suspension Status endpoint (/api/deposit-suspension)
+  if (isDepositSuspension) {
+    const suspSession = verifySessionToken(event.headers?.authorization || event.headers?.Authorization || '');
+    if (!suspSession) {
+      return {
+        statusCode: 401,
+        headers: corsHeaders,
+        body: JSON.stringify({ ok: false, success: false, error: 'Authentication required' }),
+      };
+    }
+    try {
+      const info = await getDepositSuspensionState(suspSession.email);
+      return {
+        statusCode: 200,
+        headers: corsHeaders,
+        body: JSON.stringify({ ok: true, success: true, ...info }),
+      };
+    } catch (err) {
+      return {
+        statusCode: 500,
+        headers: corsHeaders,
+        body: JSON.stringify({ ok: false, success: false, error: err?.message || 'Status lookup failed' }),
+      };
+    }
   }
 
   // 1. Live Market Prices endpoint (/api/market-prices)
@@ -1679,6 +1730,24 @@ export async function handler(event) {
         body: JSON.stringify({ success: false, error: 'Authentication required' }),
       };
     }
+
+    // Enforce 24-hour deposit suspension strictly BEFORE contacting PayHero gateway
+    const stkGuard = await checkAndEnforceDepositAllowed(stkSession.email);
+    if (!stkGuard.allowed) {
+      return {
+        statusCode: 429,
+        headers: corsHeaders,
+        body: JSON.stringify({
+          success: false,
+          suspended: true,
+          code: 'DEPOSIT_SUSPENDED',
+          message: stkGuard.info.message,
+          error: stkGuard.info.message,
+          suspension: stkGuard.info,
+        }),
+      };
+    }
+
     try {
       const parsed = body;
       const amountVal = Math.max(1, Math.round(Number(parsed.amount || parsed.amountKes || 16)));
@@ -1787,7 +1856,7 @@ export async function handler(event) {
             Prefer: 'return=minimal',
           }),
           body: JSON.stringify({
-            user_email: parsed.userEmail || externalRef || primaryReference,
+            user_email: stkSession.email || parsed.userEmail || externalRef || primaryReference,
             activity_type: 'PAYHERO_INIT',
             description: `STK Push initiated (${primaryReference})`,
             device_id: primaryReference,
@@ -1802,6 +1871,33 @@ export async function handler(event) {
           signal: AbortSignal.timeout(2500),
         });
       } catch {}
+
+      const rawStkStatus = String(data.status || '').trim().toLowerCase();
+      const isStkAccepted = Boolean(
+        response.ok &&
+          data.success !== false &&
+          rawStkStatus !== 'failed' &&
+          rawStkStatus !== 'cancelled' &&
+          rawStkStatus !== 'canceled' &&
+          rawStkStatus !== 'rejected' &&
+          (data.success === true ||
+            rawStkStatus === 'success' ||
+            rawStkStatus === 'pending' ||
+            rawStkStatus === 'queued' ||
+            Boolean(payheroRef || checkoutRequestId))
+      );
+
+      let suspensionInfo = undefined;
+      if (isStkAccepted) {
+        await registerDepositInitiation(stkSession.email, initKeys);
+      } else {
+        suspensionInfo = await recordDepositAttemptOutcome({
+          email: stkSession.email,
+          keys: initKeys,
+          outcome: 'FAILED',
+          eventTimeMs: nowTs,
+        });
+      }
 
       return {
         statusCode: response.status,
@@ -1819,11 +1915,23 @@ export async function handler(event) {
           external_reference: externalRef,
           externalReference: externalRef,
           startedAt: nowTs,
-          success: response.ok && (data.success !== false),
+          success: isStkAccepted,
+          suspension: suspensionInfo,
         }),
       };
     } catch (err) {
-      return { statusCode: 500, headers: corsHeaders, body: JSON.stringify({ success: false, error: err.message }) };
+      const parsedRef = String(body?.external_reference || body?.accountReference || body?.reference || `VTM-ERR-${Date.now()}`).trim();
+      const suspensionInfo = await recordDepositAttemptOutcome({
+        email: stkSession.email,
+        keys: [parsedRef],
+        outcome: 'FAILED',
+        eventTimeMs: Date.now(),
+      });
+      return {
+        statusCode: 500,
+        headers: corsHeaders,
+        body: JSON.stringify({ success: false, error: err.message, suspension: suspensionInfo }),
+      };
     }
   }
 
@@ -1877,6 +1985,13 @@ export async function handler(event) {
         };
         for (const k of searchKeys) webhookStore.set(k, cancelObj);
 
+        const suspensionInfo = await recordDepositAttemptOutcome({
+          email: statusSession.email,
+          keys: searchKeys,
+          outcome: 'FAILED',
+          eventTimeMs: cancelTime,
+        });
+
         return {
           statusCode: 200,
           headers: corsHeaders,
@@ -1893,6 +2008,7 @@ export async function handler(event) {
             resultDesc: 'User cancelled',
             cancelledAt: cancelTime,
             cancelledAtFormatted: cancelObj.cancelledAtFormatted,
+            suspension: suspensionInfo,
             data: cancelObj,
           }),
         };
@@ -2182,6 +2298,15 @@ export async function handler(event) {
             evalCached.isFailed
           );
           const cancelTime = cached.cancelledAt ? Number(cached.cancelledAt) : Date.now();
+          const outcomeKeys = Array.from(
+            new Set([...searchKeys, resolvedPayheroRef, resolvedCheckoutRequestId, resolvedExternalRef].filter(Boolean))
+          );
+          const suspensionInfo = await recordDepositAttemptOutcome({
+            email: statusSession.email,
+            keys: outcomeKeys,
+            outcome: evalCached.isSuccess ? 'COMPLETED' : 'FAILED',
+            eventTimeMs: cancelTime,
+          });
 
           return {
             statusCode: 200,
@@ -2206,6 +2331,7 @@ export async function handler(event) {
               cancelledAtFormatted: evalCached.isFailed
                 ? new Date(cancelTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
                 : undefined,
+              suspension: suspensionInfo,
               data: cached,
             }),
           };
@@ -2233,6 +2359,13 @@ export async function handler(event) {
         };
         for (const k of searchKeys) webhookStore.set(k, cancelObj);
 
+        const suspensionInfo = await recordDepositAttemptOutcome({
+          email: statusSession.email,
+          keys: searchKeys,
+          outcome: 'FAILED',
+          eventTimeMs: cancelTime,
+        });
+
         return {
           statusCode: 200,
           headers: corsHeaders,
@@ -2249,6 +2382,7 @@ export async function handler(event) {
             resultDesc: 'No response from user',
             cancelledAt: cancelTime,
             cancelledAtFormatted: cancelObj.cancelledAtFormatted,
+            suspension: suspensionInfo,
             data: cancelObj,
           }),
         };

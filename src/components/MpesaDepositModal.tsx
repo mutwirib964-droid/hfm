@@ -25,6 +25,8 @@ import {
   USD_KES_WITHDRAW_RATE,
   WELL_KNOWN_AFRICAN_BANKS,
   MpesaPaymentResponse,
+  DepositSuspensionState,
+  formatDepositSuspensionCountdown,
 } from '../services/payheroService';
 import { supabaseService } from '../services/supabaseService';
 import { TradingAccount } from '../types';
@@ -132,6 +134,7 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
   >(null);
 
   const [isProcessingStk, setIsProcessingStk] = useState(false);
+  const [isCancellingRequest, setIsCancellingRequest] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [failureReason, setFailureReason] = useState<string>('');
   const [stkResult, setStkResult] = useState<MpesaPaymentResponse | null>(null);
@@ -151,9 +154,52 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
   const activeCheckoutRequestIdRef = useRef<string>('');
   const activeDepositResolvedRef = useRef<boolean>(false);
 
-  // Sync payment configuration & authenticated deposit addresses when modal opens
+  const [suspensionState, setSuspensionState] = useState<DepositSuspensionState>(() =>
+    payheroService.getCachedDepositSuspension(currentUser?.email)
+  );
+  const [suspensionNowMs, setSuspensionNowMs] = useState<number>(() => Date.now());
+
+  const applySuspensionUpdate = (info?: Partial<DepositSuspensionState> | null) => {
+    if (!info) return null;
+    const saved = payheroService.saveCachedDepositSuspension(
+      latestDepositStateRef.current.currentUser?.email || currentUser?.email,
+      info
+    );
+    setSuspensionState(saved);
+    setSuspensionNowMs(Date.now());
+    return saved;
+  };
+
+  // Live 1-second countdown ticker while user has an active deposit suspension
+  useEffect(() => {
+    if (!isOpen || !suspensionState.suspendedUntil) return;
+    const tick = () => {
+      const now = Date.now();
+      setSuspensionNowMs(now);
+      if (suspensionState.suspendedUntil && now >= suspensionState.suspendedUntil) {
+        const cleared = payheroService.saveCachedDepositSuspension(currentUser?.email, {
+          suspended: false,
+          failedAttempts: 0,
+          suspendedAt: null,
+          suspendedUntil: null,
+        });
+        setSuspensionState(cleared);
+      }
+    };
+    tick();
+    const intervalId = setInterval(tick, 1000);
+    return () => clearInterval(intervalId);
+  }, [isOpen, suspensionState.suspendedUntil, currentUser?.email]);
+
+  // Sync payment configuration, suspension status & authenticated deposit addresses when modal opens
   useEffect(() => {
     if (!isOpen) return;
+    setSuspensionState(payheroService.getCachedDepositSuspension(currentUser?.email));
+    setSuspensionNowMs(Date.now());
+    payheroService.fetchDepositSuspensionStatus(currentUser?.email).then((info) => {
+      setSuspensionState(info);
+      setSuspensionNowMs(Date.now());
+    });
     payheroService.syncSecrets().then((cfg) => {
       setLiveUsdKesRate(129.56);
       if (cfg.merchantName) setPayheroMerchantName(cfg.merchantName);
@@ -175,7 +221,7 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
         })
         .catch(() => {});
     }
-  }, [isOpen]);
+  }, [isOpen, currentUser?.email]);
 
   // Pre-fill masked phone from registered user while preserving raw number for STK push
   useEffect(() => {
@@ -238,6 +284,16 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
     ...baseCryptoConfig,
     address: cryptoAddresses[baseCryptoConfig.id] || '',
   };
+
+  const liveSuspension = suspensionState.suspendedUntil
+    ? formatDepositSuspensionCountdown(
+        suspensionState.suspendedUntil,
+        suspensionNowMs,
+        suspensionState.failedAttempts,
+        suspensionState.suspendedAt
+      )
+    : suspensionState;
+  const isDepositSuspended = liveSuspension.suspended;
 
   const handleCopyCryptoAddress = (address: string) => {
     navigator.clipboard.writeText(address);
@@ -394,6 +450,15 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
             },
           });
 
+          applySuspensionUpdate(
+            res.suspension || {
+              suspended: false,
+              failedAttempts: 0,
+              suspendedAt: null,
+              suspendedUntil: null,
+            }
+          );
+
           setPayheroPopupStep('SUCCESS');
           return;
         }
@@ -468,7 +533,13 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
               rawCallbackResponse: res.raw || res.data || res,
             });
           }
-          setPayheroPopupStep('CANCELLED');
+          const updatedSusp = applySuspensionUpdate(res.suspension);
+          if (updatedSusp?.suspended) {
+            setPayheroPopupStep(null);
+            setErrorMessage(null);
+          } else {
+            setPayheroPopupStep('CANCELLED');
+          }
           return;
         }
       } catch {
@@ -493,6 +564,15 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
   // Trigger STK Push and transition to live status listener
   const handleDepositNow = async () => {
     setErrorMessage(null);
+
+    const currentGuard = payheroService.getCachedDepositSuspension(currentUser?.email);
+    if (isDepositSuspended || currentGuard.suspended) {
+      const activeGuard = isDepositSuspended ? liveSuspension : currentGuard;
+      setSuspensionState(activeGuard);
+      setPayheroPopupStep(null);
+      setErrorMessage(activeGuard.message);
+      return;
+    }
 
     if (numUsd < 16) {
       setErrorMessage(`Minimum deposit amount is $16.00 USD (KES ${usdToKes(16).toLocaleString()}).`);
@@ -557,6 +637,10 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
         accountReference,
       });
 
+      if (activeDepositResolvedRef.current) {
+        return;
+      }
+
       if (res.success) {
         // Requirement 1 & 2: Store PayHero's `reference` as primary reference, and `CheckoutRequestID` separately
         const primaryPayheroRef = res.payheroReference || res.reference || accountReference;
@@ -619,7 +703,10 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
         });
       } else {
         activeDepositResolvedRef.current = true;
-        const dispatchErrorMsg = res.message || 'Failed to dispatch M-Pesa STK prompt to your phone.';
+        const updatedSusp = applySuspensionUpdate(res.suspension);
+        const dispatchErrorMsg = updatedSusp?.suspended
+          ? updatedSusp.message
+          : res.message || 'Failed to dispatch M-Pesa STK prompt to your phone.';
         onDepositComplete({
           id: txId,
           amountUsd: numUsd,
@@ -633,29 +720,31 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
           status: 'FAILED',
           details: dispatchErrorMsg,
         });
-        payheroService.postAuditLog({
-          id: txId,
-          reference: accountReference,
-          payheroReference: accountReference,
-          checkoutId: '',
-          externalReference: accountReference,
-          amountKes: numKes,
-          amountUsd: numUsd,
-          phone: phoneCheck.display || phoneInput,
-          userEmail: currentUser?.email || 'Trader',
-          userName: currentUser?.name || 'Trader',
-          targetAccount,
-          status: 'FAILED',
-          resultCode: 'INIT_ERROR',
-          resultDesc: dispatchErrorMsg,
-          mpesaReceiptNumber: null,
-          timestamp: Date.now(),
-          callbackReceivedAt: Date.now(),
-          rawInitiationResponse: res.raw || res,
-          rawCallbackResponse: res.raw || res,
-        });
+        if (!res.suspended && !updatedSusp?.suspended) {
+          payheroService.postAuditLog({
+            id: txId,
+            reference: accountReference,
+            payheroReference: accountReference,
+            checkoutId: '',
+            externalReference: accountReference,
+            amountKes: numKes,
+            amountUsd: numUsd,
+            phone: phoneCheck.display || phoneInput,
+            userEmail: currentUser?.email || 'Trader',
+            userName: currentUser?.name || 'Trader',
+            targetAccount,
+            status: 'FAILED',
+            resultCode: 'INIT_ERROR',
+            resultDesc: dispatchErrorMsg,
+            mpesaReceiptNumber: null,
+            timestamp: Date.now(),
+            callbackReceivedAt: Date.now(),
+            rawInitiationResponse: res.raw || res,
+            rawCallbackResponse: res.raw || res,
+          });
+        }
         setPayheroPopupStep(null);
-        setErrorMessage(dispatchErrorMsg);
+        setErrorMessage(updatedSusp?.suspended ? null : dispatchErrorMsg);
       }
     } catch (err: any) {
       activeDepositResolvedRef.current = true;
@@ -701,12 +790,6 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
       activeDepositReferenceRef.current ||
       primaryPayheroRef;
 
-    if (primaryPayheroRef || checkoutRequestId) {
-      payheroService
-        .cancelDepositStatus(checkoutRequestId || primaryPayheroRef, externalRef, primaryPayheroRef)
-        .catch(() => {});
-    }
-
     if (!activeDepositResolvedRef.current) {
       activeDepositResolvedRef.current = true;
       const latest = latestDepositStateRef.current;
@@ -749,11 +832,34 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
     }
 
     setPayheroPopupStep('CANCELLED');
+
+    if (primaryPayheroRef || checkoutRequestId) {
+      setIsCancellingRequest(true);
+      try {
+        const cancelRes = await payheroService.cancelDepositStatus(
+          checkoutRequestId || primaryPayheroRef,
+          externalRef,
+          primaryPayheroRef
+        );
+        const updatedSusp = applySuspensionUpdate(cancelRes?.suspension);
+        if (updatedSusp?.suspended) {
+          setPayheroPopupStep(null);
+          setErrorMessage(null);
+        }
+      } catch {
+      } finally {
+        setIsCancellingRequest(false);
+      }
+    }
   };
 
   // Submit Crypto Deposit - Verification Only
   const handleConfirmCryptoDeposit = () => {
     setErrorMessage(null);
+    if (isDepositSuspended) {
+      setErrorMessage(liveSuspension.message);
+      return;
+    }
     const minRequired = 50;
     if (numUsd < minRequired) {
       setErrorMessage(`Minimum deposit for cryptocurrency (${activeCryptoConfig.symbol}) is $50.00 USD.`);
@@ -833,13 +939,37 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
     isPollingRef.current = false;
     if (payheroPopupStep === 'WAITING' && !activeDepositResolvedRef.current && activeDepositTxIdRef.current) {
       activeDepositResolvedRef.current = true;
+      const primaryPayheroRef =
+        stkResult?.payheroReference ||
+        stkResult?.reference ||
+        activePayheroReferenceRef.current ||
+        activeDepositReferenceRef.current;
+      const checkoutRequestId =
+        stkResult?.checkoutRequestId ||
+        activeCheckoutRequestIdRef.current ||
+        '';
+      const externalRef =
+        stkResult?.externalReference ||
+        activeDepositReferenceRef.current ||
+        primaryPayheroRef;
+
+      if (primaryPayheroRef || checkoutRequestId) {
+        payheroService
+          .cancelDepositStatus(checkoutRequestId || primaryPayheroRef, externalRef, primaryPayheroRef)
+          .then((cancelRes) => applySuspensionUpdate(cancelRes?.suspension))
+          .catch(() => {});
+      }
+
       onDepositComplete({
         id: activeDepositTxIdRef.current,
         amountUsd: numUsd,
         amountKes: numKes,
         method: 'M-PESA',
         targetAccount,
-        reference: activeDepositReferenceRef.current || `CAN-${Date.now().toString().slice(-6)}`,
+        reference: primaryPayheroRef || `CAN-${Date.now().toString().slice(-6)}`,
+        payheroReference: primaryPayheroRef || undefined,
+        checkoutRequestId: checkoutRequestId || undefined,
+        externalReference: externalRef || undefined,
         phone: phoneCheck.display || phoneInput,
         status: 'FAILED',
         details: 'Request cancelled by user',
@@ -867,7 +997,9 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
         <div className="text-center mb-5">
           <h2 className="text-xl sm:text-2xl font-bold tracking-tight">Fund Your Account</h2>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-neutral-400 mt-1">
-            {payheroPopupStep === 'WAITING'
+            {isDepositSuspended && payheroPopupStep !== 'SUCCESS'
+              ? 'Deposits temporarily suspended'
+              : payheroPopupStep === 'WAITING'
               ? 'Check your phone to complete your M-PESA deposit'
               : payheroPopupStep === 'SUCCESS'
               ? 'Deposit confirmed and credited to your account'
@@ -877,6 +1009,62 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
           </p>
         </div>
 
+        {/* SUSPENSION LOCK SCREEN: Blocks all deposit attempts for 24h after 4 failed attempts */}
+        {isDepositSuspended && payheroPopupStep !== 'SUCCESS' ? (
+          <div
+            className={`border rounded-2xl p-6 text-center space-y-4 ${
+              isDarkMode ? 'border-rose-500/30 bg-[#161922]' : 'border-rose-200 bg-rose-50/40'
+            }`}
+          >
+            <div className="w-14 h-14 rounded-full bg-rose-500/15 border border-rose-500/40 text-rose-500 flex items-center justify-center mx-auto">
+              <Clock className="w-7 h-7 stroke-[2.2]" />
+            </div>
+
+            <div className="space-y-1.5">
+              <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                {liveSuspension.message}
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-neutral-400 max-w-sm mx-auto leading-relaxed">
+                Deposits have been suspended for 24 hours after 4 unsuccessful transaction attempts. You will be able to deposit again automatically when the countdown ends.
+              </p>
+            </div>
+
+            <div
+              className={`rounded-xl border p-4 space-y-2 ${
+                isDarkMode ? 'bg-neutral-900/90 border-neutral-800' : 'bg-white border-rose-200'
+              }`}
+            >
+              <div className="text-[11px] uppercase tracking-wider font-semibold text-slate-500 dark:text-neutral-400">
+                Time Remaining
+              </div>
+              <div className="text-2xl font-mono font-extrabold text-rose-600 dark:text-rose-400 tracking-tight">
+                {liveSuspension.countdownText}
+              </div>
+              {liveSuspension.suspendedUntil && (
+                <div className="text-[11px] text-slate-500 dark:text-neutral-400">
+                  Unlocks on{' '}
+                  <span className="font-semibold text-slate-700 dark:text-neutral-200">
+                    {new Date(liveSuspension.suspendedUntil).toLocaleString([], {
+                      day: '2-digit',
+                      month: 'short',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleCloseAll}
+              className="w-full py-3 rounded-xl bg-neutral-200 dark:bg-neutral-800 hover:bg-neutral-300 dark:hover:bg-neutral-700 text-slate-800 dark:text-neutral-200 font-bold text-xs cursor-pointer transition-all"
+            >
+              Close
+            </button>
+          </div>
+        ) : (
+          <>
         {/* Method Tabs: M-PESA | Crypto | Card (Only shown when not processing transaction) */}
         {!payheroPopupStep && (
           <div className="grid grid-cols-3 gap-1.5 p-1.5 bg-slate-100 dark:bg-neutral-800/80 rounded-2xl mb-5">
@@ -1101,13 +1289,15 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     <button
                       type="button"
+                      disabled={isCancellingRequest || isDepositSuspended}
                       onClick={() => {
+                        if (isCancellingRequest || isDepositSuspended) return;
                         setPayheroPopupStep(null);
                         setErrorMessage(null);
                       }}
-                      className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D6] text-white font-bold text-xs cursor-pointer shadow-xs transition-all"
+                      className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D6] text-white font-bold text-xs cursor-pointer shadow-xs transition-all disabled:opacity-50"
                     >
-                      Try Again
+                      {isCancellingRequest ? 'Checking...' : 'Try Again'}
                     </button>
                     <button
                       type="button"
@@ -1492,6 +1682,8 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
               </div>
             </div>
           )}
+          </>
+        )}
       </div>
     </div>
   );

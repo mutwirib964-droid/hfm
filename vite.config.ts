@@ -21,6 +21,12 @@ import {
   isValidUuid,
   deterministicUuidFromEmail,
 } from './server/supabaseProxy.mjs';
+import {
+  checkAndEnforceDepositAllowed,
+  getDepositSuspensionState,
+  registerDepositInitiation,
+  recordDepositAttemptOutcome,
+} from './server/depositSuspension.mjs';
 
 const TV_LIVE_SYMBOLS: Record<
   string,
@@ -1797,6 +1803,25 @@ function payheroStkPlugin() {
       return;
     }
 
+    // Enforce 24-hour deposit suspension strictly BEFORE reading or forwarding to PayHero gateway
+    const stkGuard = await checkAndEnforceDepositAllowed(stkSession.email);
+    if (!stkGuard.allowed) {
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.statusCode = 429;
+      res.end(
+        JSON.stringify({
+          success: false,
+          suspended: true,
+          code: 'DEPOSIT_SUSPENDED',
+          message: stkGuard.info.message,
+          error: stkGuard.info.message,
+          suspension: stkGuard.info,
+        })
+      );
+      return;
+    }
+
     let bodyStr = '';
     req.on('data', (chunk: any) => {
       bodyStr += chunk;
@@ -1932,8 +1957,35 @@ function payheroStkPlugin() {
           payheroAuditLogs.unshift(pendingAuditLog);
         }
 
+        const rawStkStatus = String(data.status || '').trim().toLowerCase();
+        const isStkAccepted = Boolean(
+          response.ok &&
+            data.success !== false &&
+            rawStkStatus !== 'failed' &&
+            rawStkStatus !== 'cancelled' &&
+            rawStkStatus !== 'canceled' &&
+            rawStkStatus !== 'rejected' &&
+            (data.success === true ||
+              rawStkStatus === 'success' ||
+              rawStkStatus === 'pending' ||
+              rawStkStatus === 'queued' ||
+              Boolean(payheroRef || checkoutRequestId))
+        );
+
+        let suspensionInfo: any = undefined;
+        if (isStkAccepted) {
+          await registerDepositInitiation(stkSession.email, initKeys);
+        } else {
+          suspensionInfo = await recordDepositAttemptOutcome({
+            email: stkSession.email,
+            keys: initKeys,
+            outcome: 'FAILED',
+            eventTimeMs: nowTs,
+          });
+        }
+
         const normalized = {
-          success: Boolean(response.ok || data.success || data.status === 'success' || data.status === 'pending' || data.status === 'QUEUED'),
+          success: isStkAccepted,
           message: data.message || data.response_description || 'STK Push sent to your Safaricom phone. Please enter your M-Pesa PIN.',
           reference: primaryReference,
           payhero_reference: primaryReference,
@@ -1946,6 +1998,7 @@ function payheroStkPlugin() {
           external_reference: refVal,
           externalReference: refVal,
           startedAt: nowTs,
+          suspension: suspensionInfo,
           raw: data,
         };
 
@@ -1954,10 +2007,29 @@ function payheroStkPlugin() {
         res.statusCode = 200;
         res.end(JSON.stringify(normalized));
       } catch (err: any) {
+        let parsedRef = `VTM-ERR-${Date.now()}`;
+        try {
+          const p = JSON.parse(bodyStr || '{}');
+          if (p?.reference || p?.external_reference || p?.accountReference) {
+            parsedRef = String(p.reference || p.external_reference || p.accountReference).trim();
+          }
+        } catch {}
+        const suspensionInfo = await recordDepositAttemptOutcome({
+          email: stkSession.email,
+          keys: [parsedRef],
+          outcome: 'FAILED',
+          eventTimeMs: Date.now(),
+        });
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.statusCode = 500;
-        res.end(JSON.stringify({ success: false, error: err.message || 'Internal proxy error' }));
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: err.message || 'Internal proxy error',
+            suspension: suspensionInfo,
+          })
+        );
       }
     });
   };
@@ -2239,6 +2311,13 @@ function payheroStkPlugin() {
             };
           }
 
+          const suspensionInfo = await recordDepositAttemptOutcome({
+            email: statusSession.email,
+            keys: searchKeys,
+            outcome: 'FAILED',
+            eventTimeMs: cancelTime,
+          });
+
           res.setHeader('Content-Type', 'application/json');
           res.setHeader('Access-Control-Allow-Origin', '*');
           res.statusCode = 200;
@@ -2256,6 +2335,7 @@ function payheroStkPlugin() {
               resultDesc: 'User cancelled',
               cancelledAt: cancelTime,
               cancelledAtFormatted: cancelObj.cancelledAtFormatted,
+              suspension: suspensionInfo,
               data: cancelObj,
             })
           );
@@ -2477,6 +2557,16 @@ function payheroStkPlugin() {
               };
             }
 
+            const outcomeKeys = Array.from(
+              new Set([...searchKeys, resolvedPayheroRef, resolvedCheckoutRequestId, resolvedExternalRef].filter(Boolean))
+            );
+            const suspensionInfo = await recordDepositAttemptOutcome({
+              email: statusSession.email,
+              keys: outcomeKeys,
+              outcome: normalizedStatus,
+              eventTimeMs: cancelTime,
+            });
+
             res.setHeader('Content-Type', 'application/json');
             res.setHeader('Access-Control-Allow-Origin', '*');
             res.statusCode = 200;
@@ -2502,6 +2592,7 @@ function payheroStkPlugin() {
                 cancelledAtFormatted: evalCached.isFailed
                   ? new Date(cancelTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
                   : undefined,
+                suspension: suspensionInfo,
                 data: cached,
               })
             );
@@ -2544,6 +2635,13 @@ function payheroStkPlugin() {
             };
           }
 
+          const suspensionInfo = await recordDepositAttemptOutcome({
+            email: statusSession.email,
+            keys: searchKeys,
+            outcome: 'FAILED',
+            eventTimeMs: cancelTime,
+          });
+
           res.setHeader('Content-Type', 'application/json');
           res.setHeader('Access-Control-Allow-Origin', '*');
           res.statusCode = 200;
@@ -2561,6 +2659,7 @@ function payheroStkPlugin() {
               resultDesc: 'No response from user',
               cancelledAt: cancelTime,
               cancelledAtFormatted: cancelObj.cancelledAtFormatted,
+              suspension: suspensionInfo,
               data: cancelObj,
             })
           );
@@ -2600,7 +2699,7 @@ function payheroStkPlugin() {
       bodyStr += chunk;
     });
 
-    req.on('end', () => {
+    req.on('end', async () => {
       try {
         const body = JSON.parse(bodyStr || '{}');
         const resp = body.response || {};
@@ -2782,6 +2881,15 @@ function payheroStkPlugin() {
           });
         }
 
+        if (normalizedStatus === 'COMPLETED' || normalizedStatus === 'FAILED') {
+          await recordDepositAttemptOutcome({
+            keys: keysToStore,
+            fallbackEmail: resolvedExternalRef,
+            outcome: normalizedStatus,
+            eventTimeMs: Date.now(),
+          });
+        }
+
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.statusCode = 200;
@@ -2908,6 +3016,34 @@ function payheroStkPlugin() {
     );
   };
 
+  const handleDepositSuspensionRequest = async (req: any, res: any) => {
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.statusCode = 200;
+      res.end();
+      return;
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    const suspSession = verifySessionToken(req.headers?.authorization || req.headers?.Authorization || '');
+    if (!suspSession) {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ ok: false, success: false, error: 'Authentication required' }));
+      return;
+    }
+    try {
+      const info = await getDepositSuspensionState(suspSession.email);
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, success: true, ...info }));
+    } catch (err: any) {
+      res.statusCode = 500;
+      res.end(JSON.stringify({ ok: false, success: false, error: err?.message || 'Status lookup failed' }));
+    }
+  };
+
   return {
     name: 'payhero-stk-api',
     configureServer(server: any) {
@@ -2917,6 +3053,7 @@ function payheroStkPlugin() {
       server.middlewares.use('/api/mpesa-audit-logs', handleLogsRequest);
       server.middlewares.use('/api/payout-sync', handleMarketerWithdrawalSync);
       server.middlewares.use('/api/deposit-wallets', handleDepositWalletsRequest);
+      server.middlewares.use('/api/deposit-suspension', handleDepositSuspensionRequest);
       server.middlewares.use('/api/payhero-config', handleConfigRequest);
       server.middlewares.use('/api/payhero-stk', handleStkRequest);
       server.middlewares.use('/api/payhero-status', handleStatusRequest);
@@ -2938,6 +3075,7 @@ function payheroStkPlugin() {
       server.middlewares.use('/api/mpesa-audit-logs', handleLogsRequest);
       server.middlewares.use('/api/payout-sync', handleMarketerWithdrawalSync);
       server.middlewares.use('/api/deposit-wallets', handleDepositWalletsRequest);
+      server.middlewares.use('/api/deposit-suspension', handleDepositSuspensionRequest);
       server.middlewares.use('/api/payhero-config', handleConfigRequest);
       server.middlewares.use('/api/payhero-stk', handleStkRequest);
       server.middlewares.use('/api/payhero-status', handleStatusRequest);

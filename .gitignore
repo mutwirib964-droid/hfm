@@ -8,3 +8,4 @@ coverage/
 !.env.example
 .supabase-config.json
 .platform-db.json
+.deposit-suspension-store.json

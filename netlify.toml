@@ -144,6 +144,12 @@
   force = true
 
 [[redirects]]
+  from = "/api/deposit-suspension"
+  to = "/.netlify/functions/api?route=deposit-suspension"
+  status = 200
+  force = true
+
+[[redirects]]
   from = "/api/payhero-stk"
   to = "/.netlify/functions/api?route=payhero-stk"
   status = 200

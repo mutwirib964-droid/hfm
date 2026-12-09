@@ -3,8 +3,22 @@
  * Official API: https://backend.payhero.co.ke/api/v2/payments
  */
 
+export interface DepositSuspensionState {
+  suspended: boolean;
+  failedAttempts: number;
+  maxAttempts: number;
+  remainingAttempts: number;
+  remainingMs: number;
+  suspendedAt: number | null;
+  suspendedUntil: number | null;
+  tryAgainAfterText: string;
+  countdownText: string;
+  message: string;
+}
+
 export interface MpesaPaymentResponse {
   success: boolean;
+  suspended?: boolean;
   message: string;
   /** Primary payment transaction reference returned by PayHero (`reference`) */
   reference?: string;
@@ -17,6 +31,7 @@ export interface MpesaPaymentResponse {
   amountKes?: number;
   amountUsd?: number;
   formattedPhone?: string;
+  suspension?: DepositSuspensionState;
   raw?: any;
 }
 
@@ -54,6 +69,7 @@ export interface PayHeroStatusResponse {
   outcome?: 'COMPLETED' | 'CANCELLED' | 'INSUFFICIENT_FUNDS' | 'TIMED_OUT' | 'FAILED';
   friendlyTitle?: string;
   isDelayed?: boolean;
+  suspension?: DepositSuspensionState;
   data?: any;
   raw?: any;
 }
@@ -178,7 +194,182 @@ function getClientSessionAuthHeaders(extra: Record<string, string> = {}): Record
   };
 }
 
+const DEPOSIT_SUSPENSION_STORAGE_PREFIX = 'vtm_deposit_suspension_';
+
+function resolveDepositSuspensionStorageKey(userEmail?: string): string {
+  let clean = (userEmail || '').trim().toLowerCase();
+  if (!clean && typeof window !== 'undefined') {
+    try {
+      const savedUser = localStorage.getItem('vtm_auth_user') || localStorage.getItem('vtm_current_user');
+      if (savedUser) {
+        const parsed = JSON.parse(savedUser);
+        if (parsed?.email) clean = String(parsed.email).trim().toLowerCase();
+      }
+      if (!clean) {
+        const token = localStorage.getItem('vtm_session_token') || '';
+        const dotIdx = token.indexOf('.');
+        if (dotIdx > 0) {
+          const b64 = token.slice(0, dotIdx).replace(/-/g, '+').replace(/_/g, '/');
+          const payload = JSON.parse(atob(b64));
+          if (payload?.email) clean = String(payload.email).trim().toLowerCase();
+        }
+      }
+    } catch {}
+  }
+  return `${DEPOSIT_SUSPENSION_STORAGE_PREFIX}${clean || 'active'}`;
+}
+
+export function formatDepositSuspensionCountdown(
+  suspendedUntil?: number | null,
+  nowMs: number = Date.now(),
+  failedAttempts: number = 0,
+  suspendedAt: number | null = null
+): DepositSuspensionState {
+  const maxAttempts = 4;
+  const untilMs = suspendedUntil ? Number(suspendedUntil) : null;
+  const isSuspended = Boolean(untilMs && untilMs > nowMs);
+
+  if (!isSuspended || !untilMs) {
+    const cleanAttempts = Math.max(0, Number(failedAttempts) || 0);
+    return {
+      suspended: false,
+      failedAttempts: cleanAttempts,
+      maxAttempts,
+      remainingAttempts: Math.max(0, maxAttempts - cleanAttempts),
+      remainingMs: 0,
+      suspendedAt: null,
+      suspendedUntil: null,
+      tryAgainAfterText: '',
+      countdownText: '',
+      message: '',
+    };
+  }
+
+  const remainingMs = Math.max(0, untilMs - nowMs);
+  const totalSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+  const hoursPart = Math.floor(totalSeconds / 3600);
+  const minutesPart = Math.floor((totalSeconds % 3600) / 60);
+  const secondsPart = totalSeconds % 60;
+
+  let tryAgainAfterText = '';
+  if (remainingMs > 60 * 60 * 1000) {
+    const roundedHours = Math.min(24, Math.ceil(remainingMs / (60 * 60 * 1000)));
+    tryAgainAfterText = `${roundedHours} ${roundedHours === 1 ? 'hour' : 'hours'}`;
+  } else if (remainingMs > 59 * 60 * 1000) {
+    tryAgainAfterText = '1 hour';
+  } else {
+    const mins = Math.max(1, Math.ceil(remainingMs / 60000));
+    tryAgainAfterText = `${mins} ${mins === 1 ? 'minute' : 'minutes'}`;
+  }
+
+  const countdownText = `${String(hoursPart).padStart(2, '0')}h ${String(minutesPart).padStart(2, '0')}m ${String(secondsPart).padStart(2, '0')}s`;
+  const message = `You're suspended, try again after ${tryAgainAfterText}.`;
+
+  return {
+    suspended: true,
+    failedAttempts: Math.max(maxAttempts, Number(failedAttempts) || maxAttempts),
+    maxAttempts,
+    remainingAttempts: 0,
+    remainingMs,
+    suspendedAt,
+    suspendedUntil: untilMs,
+    tryAgainAfterText,
+    countdownText,
+    message,
+  };
+}
+
+export function getCachedDepositSuspension(userEmail?: string): DepositSuspensionState {
+  if (typeof window === 'undefined') {
+    return formatDepositSuspensionCountdown(null, Date.now(), 0, null);
+  }
+  const key = resolveDepositSuspensionStorageKey(userEmail);
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return formatDepositSuspensionCountdown(null, Date.now(), 0, null);
+    const parsed = JSON.parse(raw);
+    const until = parsed?.suspendedUntil ? Number(parsed.suspendedUntil) : null;
+    if (until && Date.now() >= until) {
+      localStorage.removeItem(key);
+      return formatDepositSuspensionCountdown(null, Date.now(), 0, null);
+    }
+    return formatDepositSuspensionCountdown(
+      until,
+      Date.now(),
+      Number(parsed?.failedAttempts) || 0,
+      parsed?.suspendedAt ? Number(parsed.suspendedAt) : null
+    );
+  } catch {
+    return formatDepositSuspensionCountdown(null, Date.now(), 0, null);
+  }
+}
+
+export function saveCachedDepositSuspension(
+  userEmail?: string,
+  info?: Partial<DepositSuspensionState> | null
+): DepositSuspensionState {
+  const formatted = formatDepositSuspensionCountdown(
+    info?.suspendedUntil ?? null,
+    Date.now(),
+    info?.failedAttempts ?? 0,
+    info?.suspendedAt ?? null
+  );
+  if (typeof window !== 'undefined') {
+    const key = resolveDepositSuspensionStorageKey(userEmail);
+    try {
+      if (formatted.suspended || formatted.failedAttempts > 0) {
+        localStorage.setItem(
+          key,
+          JSON.stringify({
+            suspendedAt: formatted.suspendedAt,
+            suspendedUntil: formatted.suspendedUntil,
+            failedAttempts: formatted.failedAttempts,
+            updatedAt: Date.now(),
+          })
+        );
+      } else {
+        localStorage.removeItem(key);
+      }
+    } catch {}
+  }
+  return formatted;
+}
+
+export async function fetchDepositSuspensionStatus(userEmail?: string): Promise<DepositSuspensionState> {
+  const fallback = getCachedDepositSuspension(userEmail);
+  let token = '';
+  try {
+    token = localStorage.getItem('vtm_session_token') || '';
+  } catch {}
+  if (!token) return fallback;
+
+  try {
+    const res = await fetch('/api/deposit-suspension', {
+      method: 'GET',
+      headers: getClientSessionAuthHeaders({ Accept: 'application/json' }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && typeof data === 'object') {
+        return saveCachedDepositSuspension(userEmail, data);
+      }
+    }
+  } catch {}
+  return fallback;
+}
+
 export async function initiateStkPush(req: PayHeroStkRequest): Promise<MpesaPaymentResponse> {
+  // Hard client-side guard: if user is suspended, reject immediately before dispatching any gateway call
+  const activeSuspension = getCachedDepositSuspension(req.userEmail);
+  if (activeSuspension.suspended) {
+    return {
+      success: false,
+      suspended: true,
+      message: activeSuspension.message,
+      suspension: activeSuspension,
+    };
+  }
+
   const msisdn = formatSafaricomPhone(req.phone);
   const externalReference = req.accountReference || req.reference || `VTM-${Date.now()}`;
 
@@ -204,6 +395,7 @@ export async function initiateStkPush(req: PayHeroStkRequest): Promise<MpesaPaym
 
   let data: any = null;
   let httpOk = false;
+  let httpStatus = 0;
 
   try {
     const res = await fetch('/api/mpesa-stk', {
@@ -214,6 +406,7 @@ export async function initiateStkPush(req: PayHeroStkRequest): Promise<MpesaPaym
       }),
       body: JSON.stringify(payload),
     });
+    httpStatus = res.status;
     const text = await res.text();
     try {
       data = JSON.parse(text);
@@ -225,6 +418,21 @@ export async function initiateStkPush(req: PayHeroStkRequest): Promise<MpesaPaym
     return {
       success: false,
       message: 'Transaction cannot be completed right now. Please try again later.',
+    };
+  }
+
+  if (data.suspension) {
+    saveCachedDepositSuspension(req.userEmail, data.suspension);
+  }
+
+  if (httpStatus === 429 || data.suspended || data.suspension?.suspended) {
+    const syncedSusp = saveCachedDepositSuspension(req.userEmail, data.suspension || data);
+    return {
+      success: false,
+      suspended: true,
+      message: syncedSusp.message || data.message || data.error || "You're suspended, try again after 24 hours.",
+      suspension: syncedSusp,
+      raw: data,
     };
   }
 
@@ -279,6 +487,7 @@ export async function initiateStkPush(req: PayHeroStkRequest): Promise<MpesaPaym
   return {
     success: false,
     message: data.message || data.error || 'Failed to initiate M-Pesa STK Push. Please check your phone number.',
+    suspension: data.suspension,
     raw: data,
   };
 }
@@ -513,6 +722,10 @@ export async function checkStkPaymentStatus(
         data.data?.external_reference ||
         extRef;
 
+      if (data.suspension) {
+        saveCachedDepositSuspension(undefined, data.suspension);
+      }
+
       return {
         success: Boolean(data.success),
         confirmed: Boolean(data.confirmed),
@@ -531,6 +744,7 @@ export async function checkStkPaymentStatus(
         outcome,
         friendlyTitle,
         isDelayed: Boolean(data.isDelayed),
+        suspension: data.suspension,
         data: data.data || data,
         raw: data,
       };
@@ -576,6 +790,9 @@ export async function cancelStkPaymentStatus(
     });
     if (res.ok) {
       const data = await res.json();
+      if (data.suspension) {
+        saveCachedDepositSuspension(undefined, data.suspension);
+      }
       const cleanDesc = sanitizeUserPayHeroMessage(
         data.resultDesc || 'User cancelled',
         data.resultCode || '1032',
@@ -595,6 +812,7 @@ export async function cancelStkPaymentStatus(
         resultDesc: cleanDesc,
         cancelledAt: data.cancelledAt || cancelTimestamp,
         cancelledAtFormatted: data.cancelledAtFormatted || new Date(cancelTimestamp).toLocaleTimeString(),
+        suspension: data.suspension,
         data: data.data || data,
         raw: data,
       };
@@ -631,6 +849,10 @@ export const payheroService = {
   fetchAuditLogs: fetchPayHeroAuditLogs,
   saveAuditLog: saveLocalPayHeroAuditLog,
   postAuditLog: postAuditLogToBackend,
+  fetchDepositSuspensionStatus,
+  getCachedDepositSuspension,
+  saveCachedDepositSuspension,
+  formatDepositSuspensionCountdown,
 };
 
 
