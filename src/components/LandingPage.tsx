@@ -1135,66 +1135,77 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
 
             <div className="py-6 space-y-4">
-              <div className="flex items-baseline justify-between">
-                <div>
-                  <div className={`text-xs font-semibold ${isDarkMode ? 'text-neutral-400' : 'text-slate-500'}`}>
-                    Gold vs US Dollar (Spot)
-                  </div>
-                  <div className={`text-3xl font-black font-mono mt-1 ${isDarkMode ? 'text-white' : 'text-slate-950'}`}>
-                    $2,748.60
-                  </div>
-                </div>
-                <div className="text-right">
-                  <div className={`text-xs font-semibold ${isDarkMode ? 'text-neutral-400' : 'text-slate-500'}`}>
-                    24h Spread
-                  </div>
-                  <div className="text-sm font-mono text-emerald-600 dark:text-emerald-400 font-bold">
-                    +1.24% (+33.80)
-                  </div>
-                </div>
-              </div>
+              {(() => {
+                const goldInst = instruments.find((i) => i.symbol === 'XAUUSD') || instruments[0];
+                const goldBid = goldInst ? goldInst.bid : 3738.29;
+                const goldAsk = goldInst ? goldInst.ask : 3738.74;
+                const goldChange = goldInst ? goldInst.change24h : -2.48;
+                const isPositive = goldChange >= 0;
+                return (
+                  <>
+                    <div className="flex items-baseline justify-between">
+                      <div>
+                        <div className={`text-xs font-semibold ${isDarkMode ? 'text-neutral-400' : 'text-slate-500'}`}>
+                          Gold vs US Dollar (Spot)
+                        </div>
+                        <div className={`text-3xl font-black font-mono mt-1 ${isDarkMode ? 'text-white' : 'text-slate-950'}`}>
+                          ${goldAsk.toFixed(2)}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className={`text-xs font-semibold ${isDarkMode ? 'text-neutral-400' : 'text-slate-500'}`}>
+                          24h Change
+                        </div>
+                        <div className={`text-sm font-mono font-bold ${isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {isPositive ? '+' : ''}{goldChange.toFixed(2)}%
+                        </div>
+                      </div>
+                    </div>
 
-              {/* Graphical Candlestick Simulation */}
-              <div
-                className={`h-32 w-full rounded-xl border p-3 flex items-end gap-1.5 justify-between ${
-                  isDarkMode ? 'bg-neutral-900/60 border-neutral-800/80' : 'bg-slate-50 border-slate-200'
-                }`}
-              >
-                {[45, 52, 48, 60, 58, 65, 72, 68, 75, 82, 79, 88, 92, 85, 96].map((val, idx) => (
-                  <div key={idx} className="flex-1 flex flex-col items-center gap-1 h-full justify-end">
+                    {/* Graphical Candlestick Simulation */}
                     <div
-                      style={{ height: `${val}%` }}
-                      className={`w-full rounded-xs transition-all ${
-                        idx % 3 === 0 ? 'bg-rose-500' : 'bg-emerald-500'
+                      className={`h-32 w-full rounded-xl border p-3 flex items-end gap-1.5 justify-between ${
+                        isDarkMode ? 'bg-neutral-900/60 border-neutral-800/80' : 'bg-slate-50 border-slate-200'
                       }`}
-                    />
-                  </div>
-                ))}
-              </div>
+                    >
+                      {[45, 52, 48, 60, 58, 65, 72, 68, 75, 82, 79, 88, 92, 85, 96].map((val, idx) => (
+                        <div key={idx} className="flex-1 flex flex-col items-center gap-1 h-full justify-end">
+                          <div
+                            style={{ height: `${val}%` }}
+                            className={`w-full rounded-xs transition-all ${
+                              idx % 3 === 0 ? 'bg-rose-500' : 'bg-emerald-500'
+                            }`}
+                          />
+                        </div>
+                      ))}
+                    </div>
 
-              {/* Order Execution Bar */}
-              <div className="grid grid-cols-2 gap-3 pt-2">
-                <button
-                  onClick={() => {
-                    setAuthMode('register');
-                    setValidationError(null);
-                    setShowAuthModal(true);
-                  }}
-                  className="py-3 rounded-xl bg-rose-600/15 border border-rose-500/40 hover:bg-rose-600/25 text-rose-600 dark:text-rose-400 font-black text-xs transition-all cursor-pointer text-center"
-                >
-                  SELL 2,748.40
-                </button>
-                <button
-                  onClick={() => {
-                    setAuthMode('register');
-                    setValidationError(null);
-                    setShowAuthModal(true);
-                  }}
-                  className="py-3 rounded-xl bg-emerald-600/15 border border-emerald-500/40 hover:bg-emerald-600/25 text-emerald-600 dark:text-emerald-400 font-black text-xs transition-all cursor-pointer text-center"
-                >
-                  BUY 2,748.60
-                </button>
-              </div>
+                    {/* Order Execution Bar */}
+                    <div className="grid grid-cols-2 gap-3 pt-2">
+                      <button
+                        onClick={() => {
+                          setAuthMode('register');
+                          setValidationError(null);
+                          setShowAuthModal(true);
+                        }}
+                        className="py-3 rounded-xl bg-rose-600/15 border border-rose-500/40 hover:bg-rose-600/25 text-rose-600 dark:text-rose-400 font-black text-xs transition-all cursor-pointer text-center"
+                      >
+                        SELL {goldBid.toFixed(2)}
+                      </button>
+                      <button
+                        onClick={() => {
+                          setAuthMode('register');
+                          setValidationError(null);
+                          setShowAuthModal(true);
+                        }}
+                        className="py-3 rounded-xl bg-emerald-600/15 border border-emerald-500/40 hover:bg-emerald-600/25 text-emerald-600 dark:text-emerald-400 font-black text-xs transition-all cursor-pointer text-center"
+                      >
+                        BUY {goldAsk.toFixed(2)}
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           </div>
         </div>
