@@ -1691,6 +1691,42 @@ export default function App() {
     return `vtm_welcome_date_${email}`;
   };
 
+  const mergeGlobalBroadcasts = (
+    list: Array<{ id: string; title: string; time: string; read: boolean; createdAt?: number }>
+  ) => {
+    try {
+      const raw = localStorage.getItem('vtm_global_broadcasts');
+      if (raw) {
+        const broadcasts = JSON.parse(raw);
+        if (Array.isArray(broadcasts)) {
+          const byId = new Map<string, { id: string; title: string; time: string; read: boolean; createdAt?: number }>();
+          for (const item of list) {
+            if (item && item.id) byId.set(item.id, item);
+          }
+          let added = false;
+          for (const b of broadcasts) {
+            if (b && b.id && b.title) {
+              if (!byId.has(b.id)) {
+                byId.set(b.id, {
+                  id: b.id,
+                  title: b.title,
+                  time: b.time || new Date(b.createdAt || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                  read: false,
+                  createdAt: b.createdAt || Date.now(),
+                });
+                added = true;
+              }
+            }
+          }
+          if (added) {
+            return Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          }
+        }
+      }
+    } catch {}
+    return list;
+  };
+
   const loadUserNotificationsFromStorage = (
     user?: UserAuthProfile | null
   ): Array<{ id: string; title: string; time: string; read: boolean; createdAt?: number }> => {
@@ -1699,15 +1735,16 @@ export default function App() {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          return parsed.filter(
+          const filtered = parsed.filter(
             (n) => n && n.id && n.title && !String(n.title).toLowerCase().includes('signed out')
           );
+          return mergeGlobalBroadcasts(filtered);
         }
       }
     } catch {
       // ignore
     }
-    return [];
+    return mergeGlobalBroadcasts([]);
   };
 
   const getNotificationsUpdatedStorageKey = (user?: UserAuthProfile | null) => {
@@ -3127,6 +3164,33 @@ export default function App() {
       }
       return updated;
     });
+  };
+
+  const handleBroadcastAnnouncement = (title: string) => {
+    const broadcastId = `broadcast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newItem = {
+      id: broadcastId,
+      title,
+      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      read: false,
+      createdAt: Date.now(),
+    };
+    try {
+      const existing = JSON.parse(localStorage.getItem('vtm_global_broadcasts') || '[]');
+      existing.unshift(newItem);
+      localStorage.setItem('vtm_global_broadcasts', JSON.stringify(existing.slice(0, 100)));
+    } catch {}
+
+    setNotifications((prev) => {
+      const updated = mergeGlobalBroadcasts([newItem, ...prev]).slice(0, 200);
+      saveUserNotificationsToStorage(currentUser, updated);
+      if (currentUser) {
+        const welcomeDate = localStorage.getItem(getWelcomeDateStorageKey(currentUser)) || '';
+        supabaseService.syncNotifications(currentUser, updated, welcomeDate);
+      }
+      return updated;
+    });
+    addNotification(`Global broadcast sent to all users: "${title}"`);
   };
 
   const handleMarkNotificationsRead = () => {
@@ -8066,6 +8130,7 @@ export default function App() {
         }}
         isDarkMode={isDarkMode}
         onToggleTheme={() => handleUpdatePlatformSetting({ isDarkMode: !isDarkMode })}
+        onBroadcastAnnouncement={handleBroadcastAnnouncement}
       />
     );
   }

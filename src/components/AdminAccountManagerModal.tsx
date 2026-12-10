@@ -29,6 +29,7 @@ import {
   Activity,
   Layers,
   AlertTriangle,
+  Megaphone,
 } from 'lucide-react';
 import { TradingAccount } from '../types';
 import { UserAuthProfile } from '../types/botTypes';
@@ -65,9 +66,10 @@ interface AdminAccountManagerModalProps {
   onToggleTheme?: () => void;
   onSignOut?: () => void;
   isFullPage?: boolean;
+  onBroadcastAnnouncement?: (title: string) => void;
 }
 
-type AdminTab = 'users' | 'balances' | 'deposits' | 'referrals';
+type AdminTab = 'users' | 'balances' | 'deposits' | 'referrals' | 'broadcast';
 
 function formatAccountCreatedDate(ts?: number): string {
   if (!ts || isNaN(ts)) {
@@ -93,6 +95,7 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
   onToggleTheme,
   onSignOut,
   isFullPage = true,
+  onBroadcastAnnouncement,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
   const [searchQuery, setSearchQuery] = useState('');
@@ -131,6 +134,11 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
   const [cloudSyncWarning, setCloudSyncWarning] = useState<string | null>(null);
   const [cloudReferralsSnapshot, setCloudReferralsSnapshot] = useState<AdminCloudReferralsSnapshot | null>(null);
   const [hasSyncedCloudOnce, setHasSyncedCloudOnce] = useState(false);
+
+  // Global Broadcast state
+  const [broadcastTitle, setBroadcastTitle] = useState('');
+  const [broadcastMessage, setBroadcastMessage] = useState('');
+  const [broadcastSuccess, setBroadcastSuccess] = useState(false);
 
   const loadLocalAdminMetrics = useCallback(() => {
     const metrics = getAllPlatformUsersWithMetrics();
@@ -1363,6 +1371,21 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
             >
               <Gift className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">Marketer Referrals ({marketersReferralsData.totalMarketerReferrals})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('broadcast')}
+              className={`px-2.5 sm:px-3.5 py-2 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer flex items-center justify-center sm:justify-start gap-1.5 min-w-0 ${
+                activeTab === 'broadcast'
+                  ? 'bg-[#E51937] text-white shadow-xs'
+                  : isDarkMode
+                  ? 'text-slate-400 hover:text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Megaphone className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Broadcast Notice</span>
             </button>
           </div>
 
@@ -2688,6 +2711,85 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
                 ))}
               </div>
             )}
+          </section>
+        )}
+        {/* TAB 5: GLOBAL BROADCAST ANNOUNCEMENT TO ALL USERS */}
+        {activeTab === 'broadcast' && (
+          <section className={`rounded-xl border overflow-hidden ${cardBg} space-y-5 p-4 sm:p-6 max-w-2xl`}>
+            <div>
+              <h2 className="text-sm sm:text-base font-bold flex items-center gap-2">
+                <Megaphone className="w-4 h-4 text-[#E51937] shrink-0" />
+                <span>Global Broadcast Notification to All Users</span>
+              </h2>
+              <p className={`text-xs ${mutedText} mt-1`}>
+                Write a platform-wide announcement or notification. Every registered user across all devices will receive this notification in real time.
+              </p>
+            </div>
+
+            {broadcastSuccess && (
+              <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-xs font-semibold flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>Global broadcast notice successfully sent to all platform users!</span>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!broadcastTitle.trim()) return;
+                const fullText = broadcastMessage.trim() ? `${broadcastTitle.trim()} — ${broadcastMessage.trim()}` : broadcastTitle.trim();
+                if (onBroadcastAnnouncement) {
+                  onBroadcastAnnouncement(fullText);
+                }
+                setBroadcastSuccess(true);
+                setBroadcastTitle('');
+                setBroadcastMessage('');
+                setTimeout(() => setBroadcastSuccess(false), 4000);
+              }}
+              className="space-y-4"
+            >
+              <div>
+                <label className={`block text-xs font-bold mb-1.5 ${isDarkMode ? 'text-neutral-200' : 'text-slate-700'}`}>
+                  Notification Title / Headline
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Scheduled System Maintenance / Bonus Promotion Live"
+                  value={broadcastTitle}
+                  onChange={(e) => setBroadcastTitle(e.target.value)}
+                  className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#E51937]/30 focus:border-[#E51937] ${
+                    isDarkMode ? 'bg-[#090B10] border-white/[0.1] text-white' : 'bg-white border-slate-300 text-slate-900'
+                  }`}
+                />
+              </div>
+
+              <div>
+                <label className={`block text-xs font-bold mb-1.5 ${isDarkMode ? 'text-neutral-200' : 'text-slate-700'}`}>
+                  Announcement Details / Message (Optional)
+                </label>
+                <textarea
+                  rows={4}
+                  placeholder="Enter detailed announcement message..."
+                  value={broadcastMessage}
+                  onChange={(e) => setBroadcastMessage(e.target.value)}
+                  className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#E51937]/30 focus:border-[#E51937] ${
+                    isDarkMode ? 'bg-[#090B10] border-white/[0.1] text-white' : 'bg-white border-slate-300 text-slate-900'
+                  }`}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={!broadcastTitle.trim()}
+                className={`py-3 px-5 rounded-xl bg-[#E51937] hover:bg-[#C0102A] text-white font-bold text-xs sm:text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                  !broadcastTitle.trim() ? 'opacity-50 cursor-not-allowed' : ''
+                }`}
+              >
+                <Megaphone className="w-4 h-4" />
+                <span>Broadcast Notice to All Users</span>
+              </button>
+            </form>
           </section>
         )}
       </main>
