@@ -93,7 +93,7 @@ export const TradesTab: React.FC<TradesTabProps> = ({
     return reconcileAccount({
       accountNumber: account?.accountNumber || '27330648',
       currentBalance: account?.balance || 0,
-      userEmail: currentUser?.email || 'user@vtmmarkets.com',
+      userEmail: currentUser?.email || '',
       closedTrades,
       transactions: account?.transactions || [],
     });

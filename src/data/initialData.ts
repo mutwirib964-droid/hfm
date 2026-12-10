@@ -954,7 +954,7 @@ export const INITIAL_ACCOUNTS: TradingAccount[] = [
     freeMargin: 100000.00,
     marginLevel: 0,
     currency: 'USD',
-    leverage: '1:1000',
+    leverage: '1:500',
     isDefault: false,
   },
   {

@@ -1279,6 +1279,10 @@ export async function handler(event) {
     rawPath.includes('deposit-wallets') ||
     body?.action === 'deposit-wallets';
 
+  const isPlatformCompliance =
+    rawPath.includes('platform-compliance') ||
+    body?.action === 'platform-compliance';
+
   const isDepositSuspension =
     rawPath.includes('deposit-suspension') ||
     body?.action === 'deposit-suspension';
@@ -1609,9 +1613,9 @@ export async function handler(event) {
         body: JSON.stringify({ ok: false, error: 'Authentication required' }),
       };
     }
-    const btcAddress = (process.env.CRYPTO_BTC_ADDRESS || '0xcc6371a1f224ac0e655b6c787be086444be2f674').trim();
-    const ethAddress = (process.env.CRYPTO_ETH_ADDRESS || '0xcc6371a1f224ac0e655b6c787be086444be2f674').trim();
-    const usdtAddress = (process.env.CRYPTO_USDT_TRC20_ADDRESS || 'TUmex3LPfRF8Zjbx8DUw6XS7YFdmuoXKuz').trim();
+    const btcAddress = (process.env.CRYPTO_BTC_ADDRESS || '').trim();
+    const ethAddress = (process.env.CRYPTO_ETH_ADDRESS || '').trim();
+    const usdtAddress = (process.env.CRYPTO_USDT_TRC20_ADDRESS || '').trim();
     return {
       statusCode: 200,
       headers: corsHeaders,
@@ -1621,6 +1625,46 @@ export async function handler(event) {
           BTC: btcAddress,
           ETH: ethAddress,
           USDT: usdtAddress,
+        },
+      }),
+    };
+  }
+
+  // 0c2. Public Platform Compliance & Support Contact endpoint (/api/platform-compliance)
+  if (isPlatformCompliance) {
+    return {
+      statusCode: 200,
+      headers: corsHeaders,
+      body: JSON.stringify({
+        ok: true,
+        license: {
+          entityName: (process.env.PLATFORM_ENTITY_NAME || 'VTM Markets').trim(),
+          tradingName: (process.env.PLATFORM_TRADING_NAME || 'VTM Markets').trim(),
+          primaryRegulator: (process.env.PLATFORM_PRIMARY_REGULATOR || '').trim(),
+          licenseNumber: (process.env.PLATFORM_LICENSE_NUMBER || '').trim(),
+          secondaryRegulator: (process.env.PLATFORM_SECONDARY_REGULATOR || '').trim(),
+          secondaryLicenseNumber: (process.env.PLATFORM_CLEARING_REF || '').trim(),
+          leiCode: (process.env.PLATFORM_LEI_CODE || '').trim(),
+          jurisdiction: (process.env.PLATFORM_JURISDICTION || '').trim(),
+          registeredAddress: (process.env.PLATFORM_REGISTERED_ADDRESS || '').trim(),
+          status: (process.env.PLATFORM_LICENSE_STATUS || '').trim(),
+          issuedDate: (process.env.PLATFORM_LICENSE_ISSUED_DATE || '').trim(),
+          validThrough: (process.env.PLATFORM_LICENSE_VALID_THROUGH || '').trim(),
+          custodyStandard: (
+            process.env.PLATFORM_CUSTODY_STANDARD ||
+            'Segregated Tier-1 Client Trust Accounts · Negative Balance Protection'
+          ).trim(),
+        },
+        support: {
+          supportEmail: (process.env.PLATFORM_SUPPORT_EMAIL || '').trim(),
+          complianceEmail: (process.env.PLATFORM_COMPLIANCE_EMAIL || '').trim(),
+          globalPhone: (process.env.PLATFORM_GLOBAL_PHONE || '').trim(),
+          regionalPhone: (process.env.PLATFORM_REGIONAL_PHONE || '').trim(),
+          deskHours: (process.env.PLATFORM_DESK_HOURS || '24/7 Priority Client & Funding Desk').trim(),
+          responseSla: (
+            process.env.PLATFORM_RESPONSE_SLA ||
+            'Under 5 minutes on Live Desk · Under 2 hours via Email'
+          ).trim(),
         },
       }),
     };
@@ -1775,7 +1819,7 @@ export async function handler(event) {
         authHeader = `Basic ${authHeader}`;
       }
 
-      const channelId = Number(process.env.PAYHERO_CHANNEL_ID || process.env.VITE_PAYHERO_CHANNEL_ID || 10947);
+      const channelId = Number(process.env.PAYHERO_CHANNEL_ID || process.env.VITE_PAYHERO_CHANNEL_ID || 0);
 
       if (!authHeader || authHeader === 'Basic ' || authHeader === 'Basic Og==') {
         return {
@@ -2103,7 +2147,7 @@ export async function handler(event) {
           ''
         ).trim();
         const authHeader = rawKey.startsWith('Basic ') ? rawKey : `Basic ${rawKey}`;
-        const channelId = Number(process.env.PAYHERO_CHANNEL_ID || process.env.VITE_PAYHERO_CHANNEL_ID || 10947);
+        const channelId = Number(process.env.PAYHERO_CHANNEL_ID || process.env.VITE_PAYHERO_CHANNEL_ID || 0);
 
         if (rawKey) {
           const statusQueryCandidates = Array.from(
@@ -2740,8 +2784,8 @@ export async function handler(event) {
             role: safeRole,
             createdAt: existing.createdAt || rawUser.createdAt || (rawUser.created_at ? new Date(rawUser.created_at).getTime() : Date.now()),
             accountNumber: rawUser.account_number || rawUser.accountNumber || existing.accountNumber || String(Math.floor(10000000 + Math.random() * 90000000)),
-            countryCode: rawUser.country_code || rawUser.countryCode || existing.countryCode || '+254',
-            countryName: rawUser.country_name || rawUser.countryName || existing.countryName || 'Kenya',
+            countryCode: rawUser.country_code || rawUser.countryCode || existing.countryCode || '+44',
+            countryName: rawUser.country_name || rawUser.countryName || existing.countryName || 'United Kingdom',
             phoneNumber: preservedBulkPhone,
             phone: preservedBulkPhone,
             phone_number: preservedBulkPhone,

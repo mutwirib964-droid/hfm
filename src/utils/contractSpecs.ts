@@ -260,9 +260,38 @@ export function calculateUnifiedPnL(
   };
 }
 
+export const ALLOWED_LEVERAGE_TIERS = ['1:50', '1:100', '1:200', '1:300', '1:400', '1:500'] as const;
+export const ALLOWED_LEVERAGE_NUMBERS = [50, 100, 200, 300, 400, 500] as const;
+
+export function clampLeverageNumber(raw: unknown, fallback = 500): number {
+  const num =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string'
+      ? Number(raw.replace(/^1:/i, '').trim())
+      : fallback;
+  const safe = Number.isFinite(num) && num > 0 ? num : fallback;
+  return Math.min(500, Math.max(50, safe));
+}
+
+export function normalizeLeverageLabel(raw?: string | number | null): string {
+  const clamped = clampLeverageNumber(raw, 500);
+  // Snap to nearest allowed tier [50, 100, 200, 300, 400, 500]
+  let best: number = ALLOWED_LEVERAGE_NUMBERS[ALLOWED_LEVERAGE_NUMBERS.length - 1];
+  let bestDiff = Infinity;
+  for (const tier of ALLOWED_LEVERAGE_NUMBERS) {
+    const diff = Math.abs(tier - clamped);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = tier;
+    }
+  }
+  return `1:${best}`;
+}
+
 /**
  * Calculate required margin for a position based on leverage and instrument specs.
- * Default leverage 1:500 (0.2%).
+ * Leverage is clamped between 1:50 (min) and 1:500 (max).
  */
 export function calculateRequiredMargin(
   _symbol: string,
@@ -271,7 +300,7 @@ export function calculateRequiredMargin(
   leverageRatio = 500
 ): number {
   if (!lots || lots <= 0) return 0;
-  const leverage = Math.max(1, leverageRatio || 500);
+  const leverage = clampLeverageNumber(leverageRatio, 500);
   const margin = (lots * 20000) / leverage;
   return Number(margin.toFixed(2));
 }

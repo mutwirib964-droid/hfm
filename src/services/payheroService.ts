@@ -401,7 +401,7 @@ export async function initiateStkPush(req: PayHeroStkRequest): Promise<MpesaPaym
   if (!isValidSafaricomPhone(msisdn)) {
     return {
       success: false,
-      message: 'Please enter a valid Safaricom M-Pesa phone number (e.g., 0712 345 678 or 254712345678).',
+      message: 'Please enter a valid Safaricom M-Pesa phone number.',
     };
   }
 

@@ -74,7 +74,7 @@ export const Security2FAModal: React.FC<Security2FAModalProps> = ({
     return () => clearInterval(timer);
   }, [isOpen]);
 
-  const cleanSecret = (twoFactorSecret || 'JBSWY3DPEHPK3PXP').replace(/\s+/g, '').toUpperCase();
+  const cleanSecret = (twoFactorSecret || '').replace(/\s+/g, '').toUpperCase();
   const formattedSecret = formatSecretForDisplay(cleanSecret);
   const liveTotpCode = useMemo(() => generateTotpCodeSync(cleanSecret, nowMs), [cleanSecret, nowMs]);
   const remainingSec = getTotpRemainingSeconds(nowMs);
@@ -667,7 +667,7 @@ export const TotpVerificationModal: React.FC<TotpVerificationModalProps> = ({
     return () => clearInterval(timer);
   }, [isOpen]);
 
-  const cleanSecret = (twoFactorSecret || 'JBSWY3DPEHPK3PXP').replace(/\s+/g, '').toUpperCase();
+  const cleanSecret = (twoFactorSecret || '').replace(/\s+/g, '').toUpperCase();
   const liveCode = useMemo(() => generateTotpCodeSync(cleanSecret, nowMs), [cleanSecret, nowMs]);
   const remainingSec = getTotpRemainingSeconds(nowMs);
 

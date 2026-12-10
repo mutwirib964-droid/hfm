@@ -57,6 +57,8 @@ import {
   formatLocalPhoneInput,
   validatePhoneForCountry,
 } from '../utils/countryPhoneConfig';
+import { LegalComplianceModal, ComplianceTab } from './LegalComplianceModal';
+import { VTM_PLATFORM_LICENSE, VTM_SUPPORT_CONTACT } from '../data/platformCompliance';
 
 interface LandingPageProps {
   instruments: Instrument[];
@@ -89,7 +91,6 @@ export function detectUserCountry(): CountryOption {
     const match = COUNTRY_OPTIONS.find((c) => {
       if (c.code === 'US' && (tz.includes('New_York') || tz.includes('Chicago') || tz.includes('Los_Angeles') || tz.includes('Denver'))) return true;
       if (c.code === 'GB' && tz.includes('London')) return true;
-      if (c.code === 'KE' && (tz.includes('Nairobi') || tz.includes('Kenya'))) return true;
       if (c.code === 'NG' && tz.includes('Lagos')) return true;
       if (c.code === 'ZA' && tz.includes('Johannesburg')) return true;
       if (c.code === 'AE' && tz.includes('Dubai')) return true;
@@ -129,6 +130,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const [referralCodeInput, setReferralCodeInput] = useState('');
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [legalModalTab, setLegalModalTab] = useState<ComplianceTab | null>(null);
 
   // Native Full Screen state and handler for Desktop PC
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -676,7 +678,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             }`}
           >
             <div className={`text-2xl sm:text-3xl font-black font-mono ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
-              1:2000
+              1:500
             </div>
             <div className={`text-xs mt-1.5 font-bold ${isDarkMode ? 'text-neutral-400' : 'text-slate-600'}`}>
               Flexible Dynamic Leverage
@@ -1259,7 +1261,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               Open Live Trading Accounts & Execute
             </h3>
             <p className={`text-xs mt-2 leading-relaxed ${isDarkMode ? 'text-neutral-400' : 'text-slate-600'}`}>
-              Choose your leverage up to 1:2000, launch the WebTrader terminal, and execute trades with institutional STP/ECN
+              Choose your leverage from 1:50 up to 1:500, launch the WebTrader terminal, and execute trades with institutional STP/ECN
               pricing.
             </p>
           </div>
@@ -1321,17 +1323,128 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
           </div>
 
+          {/* Regulatory License & Official VTM Support Channels */}
+          <div
+            className={`grid grid-cols-1 md:grid-cols-3 gap-6 pb-8 border-b ${
+              isDarkMode ? 'border-neutral-800/80' : 'border-slate-200'
+            }`}
+          >
+            <div className="space-y-2">
+              <div className={`text-xs font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                Regulatory License
+              </div>
+              <div className="text-[11px] space-y-1">
+                <div>
+                  {VTM_PLATFORM_LICENSE.primaryRegulator}:{' '}
+                  <span className={`font-mono font-bold tabular-nums ${isDarkMode ? 'text-neutral-200' : 'text-slate-800'}`}>
+                    {VTM_PLATFORM_LICENSE.licenseNumber}
+                  </span>
+                </div>
+                <div>
+                  Clearing Ref:{' '}
+                  <span className={`font-mono tabular-nums ${isDarkMode ? 'text-neutral-300' : 'text-slate-700'}`}>
+                    {VTM_PLATFORM_LICENSE.secondaryLicenseNumber}
+                  </span>{' '}
+                  · LEI:{' '}
+                  <span className="font-mono tabular-nums">{VTM_PLATFORM_LICENSE.leiCode}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLegalModalTab('license')}
+                  className="text-[#E51937] hover:underline font-semibold cursor-pointer inline-flex items-center gap-1 pt-0.5"
+                >
+                  <span>Inspect License Certificate</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className={`text-xs font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                VTM Client Support Desk
+              </div>
+              <div className="text-[11px] space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <Mail className="w-3.5 h-3.5 text-[#E51937] shrink-0" />
+                  <a
+                    href={`mailto:${VTM_SUPPORT_CONTACT.supportEmail}`}
+                    className={`font-mono font-semibold hover:underline ${isDarkMode ? 'text-neutral-200' : 'text-slate-800'}`}
+                  >
+                    {VTM_SUPPORT_CONTACT.supportEmail}
+                  </a>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Phone className="w-3.5 h-3.5 text-[#E51937] shrink-0" />
+                  <a
+                    href={`tel:${VTM_SUPPORT_CONTACT.globalPhone.replace(/\s+/g, '')}`}
+                    className={`font-mono tabular-nums font-semibold hover:underline ${isDarkMode ? 'text-neutral-200' : 'text-slate-800'}`}
+                  >
+                    {VTM_SUPPORT_CONTACT.globalPhone}
+                  </a>
+                  <span aria-hidden="true">·</span>
+                  <a
+                    href={`tel:${VTM_SUPPORT_CONTACT.regionalPhone.replace(/\s+/g, '')}`}
+                    className={`font-mono tabular-nums font-semibold hover:underline ${isDarkMode ? 'text-neutral-200' : 'text-slate-800'}`}
+                  >
+                    {VTM_SUPPORT_CONTACT.regionalPhone}
+                  </a>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLegalModalTab('support')}
+                  className="text-[#E51937] hover:underline font-semibold cursor-pointer inline-flex items-center gap-1 pt-0.5"
+                >
+                  <span>All Support &amp; Compliance Contacts</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className={`text-xs font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                Terms &amp; Platform Guidelines
+              </div>
+              <div className="text-[11px] space-y-1">
+                <p className="leading-relaxed">
+                  Review account margin rules ($10 min per 0.01 lot), deposit &amp; withdrawal thresholds ($16 / $35), and
+                  daily payment gateway safeguards.
+                </p>
+                <div className="flex items-center gap-3 pt-0.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setLegalModalTab('terms')}
+                    className="text-[#E51937] hover:underline font-semibold cursor-pointer"
+                  >
+                    Terms of Business
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => setLegalModalTab('guidelines')}
+                    className="text-[#E51937] hover:underline font-semibold cursor-pointer"
+                  >
+                    Trading Guidelines
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Legal Entity Information */}
           <div className="space-y-3 text-[11px] leading-relaxed">
             <p>
-              <strong className={isDarkMode ? 'text-neutral-200' : 'text-slate-800'}>VTM Markets Global Ltd</strong> is authorized
-              and regulated by international financial services authorities. Registered address: Global Financial Centre,
-              Victoria, Seychelles. VTM Markets adheres strictly to international anti-money laundering (AML) and
-              counter-terrorism financing (CTF) mandates.
+              <strong className={isDarkMode ? 'text-neutral-200' : 'text-slate-800'}>{VTM_PLATFORM_LICENSE.entityName}</strong> is
+              authorized under securities dealer registration{' '}
+              <span className="font-mono tabular-nums font-semibold">{VTM_PLATFORM_LICENSE.licenseNumber}</span>. Registered
+              address: {VTM_PLATFORM_LICENSE.registeredAddress}. VTM Markets adheres strictly to international anti-money
+              laundering (AML) and counter-terrorism financing (CTF) mandates.
             </p>
             <p>
-              Client funds are held in segregated bank accounts with tier-1 international credit institutions, strictly isolated
-              from corporate operational capital.
+              {VTM_PLATFORM_LICENSE.custodyStandard}. For formal compliance or account inquiries, contact{' '}
+              <a href={`mailto:${VTM_SUPPORT_CONTACT.complianceEmail}`} className="underline">
+                {VTM_SUPPORT_CONTACT.complianceEmail}
+              </a>
+              .
             </p>
           </div>
 
@@ -1339,7 +1452,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           <div className="p-5 rounded-2xl border border-rose-500/30 bg-rose-500/5 text-slate-700 dark:text-neutral-300 space-y-2.5">
             <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400 font-bold text-xs uppercase tracking-wider">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>Risk Warning & Regulatory Disclosure</span>
+              <span>Risk Warning &amp; Regulatory Disclosure</span>
             </div>
 
             <p className="text-[11px] leading-relaxed">
@@ -1362,13 +1475,47 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               isDarkMode ? 'border-neutral-800/80 text-neutral-400' : 'border-slate-200 text-slate-500'
             }`}
           >
-            <div>© {new Date().getFullYear()} VTM Markets Global Ltd. All rights reserved.</div>
-            <div className="flex items-center gap-4 flex-wrap">
-              <span className="hover:underline cursor-pointer">Terms of Business</span>
-              <span>•</span>
-              <span className="hover:underline cursor-pointer">Privacy Policy</span>
-              <span>•</span>
-              <span className="hover:underline cursor-pointer">Anti-Fraud & Withdrawal Security Policy</span>
+            <div>© {new Date().getFullYear()} {VTM_PLATFORM_LICENSE.entityName}. All rights reserved.</div>
+            <div className="flex items-center gap-3 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('license')}
+                className="hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Platform License ({VTM_PLATFORM_LICENSE.licenseNumber})
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('terms')}
+                className="hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Terms of Business
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('guidelines')}
+                className="hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Trading Guidelines
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('privacy')}
+                className="hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Privacy &amp; Anti-Fraud Policy
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('support')}
+                className="hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Support Contact
+              </button>
             </div>
           </div>
 
@@ -1763,7 +1910,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </form>
 
                 {/* Switch between Register and Login */}
-                <div className="pt-3 border-t border-slate-200 dark:border-neutral-800 text-center w-full max-w-full">
+                <div className="pt-3 border-t border-slate-200 dark:border-neutral-800 text-center w-full max-w-full space-y-2">
                   {authMode === 'register' ? (
                     <p className={`text-xs sm:text-sm ${isDarkMode ? 'text-neutral-400' : 'text-slate-600'}`}>
                       Already have an account?{' '}
@@ -1793,12 +1940,48 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       </button>
                     </p>
                   )}
+
+                  <p className={`text-[11px] ${isDarkMode ? 'text-neutral-400' : 'text-slate-500'}`}>
+                    By continuing, you agree to our{' '}
+                    <button
+                      type="button"
+                      onClick={() => setLegalModalTab('terms')}
+                      className="underline hover:text-[#E51937] cursor-pointer"
+                    >
+                      Terms of Business
+                    </button>
+                    ,{' '}
+                    <button
+                      type="button"
+                      onClick={() => setLegalModalTab('guidelines')}
+                      className="underline hover:text-[#E51937] cursor-pointer"
+                    >
+                      Trading Guidelines
+                    </button>{' '}
+                    &amp;{' '}
+                    <button
+                      type="button"
+                      onClick={() => setLegalModalTab('license')}
+                      className="underline hover:text-[#E51937] cursor-pointer"
+                    >
+                      License ({VTM_PLATFORM_LICENSE.licenseNumber})
+                    </button>
+                    .
+                  </p>
                 </div>
               </div>
             </div>
           </div>
         </div>
       )}
+
+      {/* Legal, Platform License, Support & Guidelines Modal */}
+      <LegalComplianceModal
+        isOpen={legalModalTab !== null}
+        onClose={() => setLegalModalTab(null)}
+        initialTab={legalModalTab || 'license'}
+        isDarkMode={isDarkMode}
+      />
     </div>
   );
 };

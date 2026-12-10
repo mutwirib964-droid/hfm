@@ -710,7 +710,7 @@ function payheroStkPlugin() {
       process.env.PAYHERO_CHANNEL_ID ||
       process.env.VITE_PAYHERO_CHANNEL_ID ||
       savedConfig.channelId ||
-      10947
+      0
     );
 
     const rawRate = Number(
@@ -731,7 +731,7 @@ function payheroStkPlugin() {
 
     return {
       basicAuth: basicAuth.startsWith('Basic ') ? basicAuth : `Basic ${basicAuth}`,
-      channelId: Number.isFinite(channelId) ? channelId : 10947,
+      channelId: Number.isFinite(channelId) && channelId > 0 ? channelId : 0,
       accountId: '',
       apiKey: '',
       merchantName: 'VTMMARKETS',
@@ -787,109 +787,7 @@ function payheroStkPlugin() {
 
   // In-memory store for webhook callbacks received from PayHero
   const webhookStore = new Map<string, any>();
-  const payheroAuditLogs: any[] = [
-    {
-      id: 'ph-audit-init-01',
-      reference: 'VTM-948201',
-      checkoutId: 'ws_CO_21102026081422119',
-      amountKes: 2500,
-      amountUsd: 19.23,
-      phone: '254712345678',
-      userEmail: 'trader.alex@gmail.com',
-      userName: 'Alex Mwangi',
-      targetAccount: 'VTM Wallet',
-      status: 'COMPLETED',
-      resultCode: '0',
-      resultDesc: 'The service request is processed successfully.',
-      mpesaReceiptNumber: 'TLK94J2KD1',
-      timestamp: Date.now() - 3600000,
-      callbackReceivedAt: Date.now() - 3585000,
-      rawInitiationResponse: {
-        success: true,
-        status: 'pending',
-        checkout_id: 'ws_CO_21102026081422119',
-        reference: 'VTM-948201',
-        message: 'STK Push sent to customer phone.',
-      },
-      rawCallbackResponse: {
-        status: 'Success',
-        response: {
-          MerchantRequestID: '29115-34620561-1',
-          CheckoutRequestID: 'ws_CO_21102026081422119',
-          ResultCode: 0,
-          ResultDesc: 'The service request is processed successfully.',
-          Amount: 2500,
-          MpesaReceiptNumber: 'TLK94J2KD1',
-          TransactionDate: 20261021081422,
-          PhoneNumber: 254712345678,
-        },
-        reference: 'VTM-948201',
-        external_reference: 'VTM-948201',
-      },
-    },
-    {
-      id: 'ph-audit-init-02',
-      reference: 'VTM-739102',
-      checkoutId: 'ws_CO_21102026083015442',
-      amountKes: 5000,
-      amountUsd: 38.46,
-      phone: '254722889900',
-      userEmail: 'sarah.k@vtmmarkets.com',
-      userName: 'Sarah Kemunto',
-      targetAccount: 'Account #782910',
-      status: 'FAILED',
-      resultCode: '1032',
-      resultDesc: 'Request cancelled by user',
-      mpesaReceiptNumber: null,
-      timestamp: Date.now() - 7200000,
-      callbackReceivedAt: Date.now() - 7180000,
-      rawInitiationResponse: {
-        success: true,
-        status: 'pending',
-        checkout_id: 'ws_CO_21102026083015442',
-        reference: 'VTM-739102',
-        message: 'STK Push sent to customer phone.',
-      },
-      rawCallbackResponse: {
-        status: 'Failed',
-        response: {
-          MerchantRequestID: '29115-34620890-1',
-          CheckoutRequestID: 'ws_CO_21102026083015442',
-          ResultCode: 1032,
-          ResultDesc: 'Request cancelled by user',
-          Amount: 5000,
-          PhoneNumber: 254722889900,
-        },
-        reference: 'VTM-739102',
-        external_reference: 'VTM-739102',
-      },
-    },
-    {
-      id: 'ph-audit-init-03',
-      reference: 'VTM-612450',
-      checkoutId: 'ws_CO_21102026090510887',
-      amountKes: 3200,
-      amountUsd: 24.62,
-      phone: '254790112233',
-      userEmail: 'brian.mutwiri@gmail.com',
-      userName: 'Brian Mutwiri',
-      targetAccount: 'VTM Wallet',
-      status: 'PENDING',
-      resultCode: null,
-      resultDesc: 'STK push dispatched. Awaiting M-Pesa PIN authorization.',
-      mpesaReceiptNumber: null,
-      timestamp: Date.now() - 30000,
-      callbackReceivedAt: null,
-      rawInitiationResponse: {
-        success: true,
-        status: 'pending',
-        checkout_id: 'ws_CO_21102026090510887',
-        reference: 'VTM-612450',
-        message: 'STK Push sent to your Safaricom phone. Please enter your M-Pesa PIN.',
-      },
-      rawCallbackResponse: null,
-    },
-  ];
+  const payheroAuditLogs: any[] = [];
   const syncedMarketerWithdrawalIds = new Set<string>();
   const DEFAULT_ONEAPP_WITHDRAWAL_URL = 'https://vtmmarkets.lovable.app/api/public/vtmmarkets/withdrawal';
   const FALLBACK_ONEAPP_WITHDRAWAL_URL = 'https://shadow-app-engine.lovable.app/api/public/vtmmarkets/withdrawal';
@@ -3008,9 +2906,50 @@ function payheroStkPlugin() {
       JSON.stringify({
         ok: true,
         wallets: {
-          BTC: (process.env.CRYPTO_BTC_ADDRESS || '0xcc6371a1f224ac0e655b6c787be086444be2f674').trim(),
-          ETH: (process.env.CRYPTO_ETH_ADDRESS || '0xcc6371a1f224ac0e655b6c787be086444be2f674').trim(),
-          USDT: (process.env.CRYPTO_USDT_TRC20_ADDRESS || 'TUmex3LPfRF8Zjbx8DUw6XS7YFdmuoXKuz').trim(),
+          BTC: (process.env.CRYPTO_BTC_ADDRESS || '').trim(),
+          ETH: (process.env.CRYPTO_ETH_ADDRESS || '').trim(),
+          USDT: (process.env.CRYPTO_USDT_TRC20_ADDRESS || '').trim(),
+        },
+      })
+    );
+  };
+
+  const handlePlatformComplianceRequest = (_req: any, res: any) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    res.statusCode = 200;
+    res.end(
+      JSON.stringify({
+        ok: true,
+        license: {
+          entityName: (process.env.PLATFORM_ENTITY_NAME || 'VTM Markets').trim(),
+          tradingName: (process.env.PLATFORM_TRADING_NAME || 'VTM Markets').trim(),
+          primaryRegulator: (process.env.PLATFORM_PRIMARY_REGULATOR || '').trim(),
+          licenseNumber: (process.env.PLATFORM_LICENSE_NUMBER || '').trim(),
+          secondaryRegulator: (process.env.PLATFORM_SECONDARY_REGULATOR || '').trim(),
+          secondaryLicenseNumber: (process.env.PLATFORM_CLEARING_REF || '').trim(),
+          leiCode: (process.env.PLATFORM_LEI_CODE || '').trim(),
+          jurisdiction: (process.env.PLATFORM_JURISDICTION || '').trim(),
+          registeredAddress: (process.env.PLATFORM_REGISTERED_ADDRESS || '').trim(),
+          status: (process.env.PLATFORM_LICENSE_STATUS || '').trim(),
+          issuedDate: (process.env.PLATFORM_LICENSE_ISSUED_DATE || '').trim(),
+          validThrough: (process.env.PLATFORM_LICENSE_VALID_THROUGH || '').trim(),
+          custodyStandard: (
+            process.env.PLATFORM_CUSTODY_STANDARD ||
+            'Segregated Tier-1 Client Trust Accounts · Negative Balance Protection'
+          ).trim(),
+        },
+        support: {
+          supportEmail: (process.env.PLATFORM_SUPPORT_EMAIL || '').trim(),
+          complianceEmail: (process.env.PLATFORM_COMPLIANCE_EMAIL || '').trim(),
+          globalPhone: (process.env.PLATFORM_GLOBAL_PHONE || '').trim(),
+          regionalPhone: (process.env.PLATFORM_REGIONAL_PHONE || '').trim(),
+          deskHours: (process.env.PLATFORM_DESK_HOURS || '24/7 Priority Client & Funding Desk').trim(),
+          responseSla: (
+            process.env.PLATFORM_RESPONSE_SLA ||
+            'Under 5 minutes on Live Desk · Under 2 hours via Email'
+          ).trim(),
         },
       })
     );
@@ -3054,6 +2993,7 @@ function payheroStkPlugin() {
       server.middlewares.use('/api/payout-sync', handleMarketerWithdrawalSync);
       server.middlewares.use('/api/deposit-wallets', handleDepositWalletsRequest);
       server.middlewares.use('/api/deposit-suspension', handleDepositSuspensionRequest);
+      server.middlewares.use('/api/platform-compliance', handlePlatformComplianceRequest);
       server.middlewares.use('/api/payhero-config', handleConfigRequest);
       server.middlewares.use('/api/payhero-stk', handleStkRequest);
       server.middlewares.use('/api/payhero-status', handleStatusRequest);
@@ -3076,6 +3016,7 @@ function payheroStkPlugin() {
       server.middlewares.use('/api/payout-sync', handleMarketerWithdrawalSync);
       server.middlewares.use('/api/deposit-wallets', handleDepositWalletsRequest);
       server.middlewares.use('/api/deposit-suspension', handleDepositSuspensionRequest);
+      server.middlewares.use('/api/platform-compliance', handlePlatformComplianceRequest);
       server.middlewares.use('/api/payhero-config', handleConfigRequest);
       server.middlewares.use('/api/payhero-stk', handleStkRequest);
       server.middlewares.use('/api/payhero-status', handleStatusRequest);
@@ -4107,8 +4048,8 @@ export default defineConfig(() => {
                     role: safeRole,
                     createdAt: existing.createdAt || rawUser.createdAt || (rawUser.created_at ? new Date(rawUser.created_at).getTime() : Date.now()),
                     accountNumber: rawUser.account_number || rawUser.accountNumber || existing.accountNumber || String(Math.floor(10000000 + Math.random() * 90000000)),
-                    countryCode: rawUser.country_code || rawUser.countryCode || existing.countryCode || '+254',
-                    countryName: rawUser.country_name || rawUser.countryName || existing.countryName || 'Kenya',
+                    countryCode: rawUser.country_code || rawUser.countryCode || existing.countryCode || '+44',
+                    countryName: rawUser.country_name || rawUser.countryName || existing.countryName || 'United Kingdom',
                     phoneNumber: preservedBulkPhone,
                     phone: preservedBulkPhone,
                     phone_number: preservedBulkPhone,

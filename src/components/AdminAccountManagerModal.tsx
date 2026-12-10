@@ -34,6 +34,7 @@ import { TradingAccount } from '../types';
 import { UserAuthProfile } from '../types/botTypes';
 import { getUsdKesRate } from '../services/payheroService';
 import { referralService } from '../services/referralService';
+import { normalizeLeverageLabel } from '../utils/contractSpecs';
 import {
   getAllRegisteredUsers,
   loadUserFinancials,
@@ -2018,7 +2019,7 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
                               Leverage
                             </label>
                             <select
-                              value={selectedAcc.leverage}
+                              value={normalizeLeverageLabel(selectedAcc.leverage)}
                               onChange={(e) =>
                                 handleUpdateAccountField(
                                   selectedAccIndex,
@@ -2032,11 +2033,12 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
                                   : 'bg-white border-slate-300 text-slate-900'
                               }`}
                             >
+                              <option value="1:50">1:50</option>
                               <option value="1:100">1:100</option>
                               <option value="1:200">1:200</option>
+                              <option value="1:300">1:300</option>
+                              <option value="1:400">1:400</option>
                               <option value="1:500">1:500</option>
-                              <option value="1:1000">1:1000</option>
-                              <option value="1:2000">1:2000</option>
                             </select>
                           </div>
                         </div>

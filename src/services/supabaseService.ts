@@ -32,6 +32,7 @@ import {
 } from './botTradingService';
 import { getUsdKesWithdrawRate } from './payheroService';
 import { LedgerEntry } from '../utils/financialLedger';
+import { normalizeLeverageLabel } from '../utils/contractSpecs';
 
 
 const ONEAPP_SYNCED_WITHDRAWALS_KEY = 'vtm_synced_oneapp_withdrawals';
@@ -1621,7 +1622,7 @@ class SupabaseService {
                   freeMargin: isDemo ? 100000 : Number(meta.balance || 0),
                   marginLevel: 0,
                   currency: meta.currency || 'USD',
-                  leverage: meta.leverage || '1:500',
+                  leverage: normalizeLeverageLabel(meta.leverage || '1:500'),
                   createdAt: Number.isFinite(parsedCreated) ? parsedCreated : 0,
                 });
               }
@@ -2012,8 +2013,8 @@ class SupabaseService {
                 email: rawEmail,
                 phoneNumber: r.phone_number || '',
                 phone: r.phone_number || '',
-                countryCode: r.country_code || '+254',
-                countryName: r.country_name || 'Kenya',
+                countryCode: r.country_code || '+44',
+                countryName: r.country_name || 'United Kingdom',
                 accountNumber: r.account_number || '27330648',
                 role: r.role === 'admin' ? 'admin' : r.role === 'marketer' ? 'marketer' : 'normal',
                 isLoggedIn: true,
@@ -2041,8 +2042,8 @@ class SupabaseService {
                 email: rawEmail,
                 phoneNumber: '',
                 phone: '',
-                countryCode: '+254',
-                countryName: 'Kenya',
+                countryCode: '+44',
+                countryName: 'United Kingdom',
                 accountNumber: String(firstAccNum),
                 role: 'normal',
                 isLoggedIn: true,
@@ -4721,7 +4722,7 @@ class SupabaseService {
                     freeMargin: bal,
                     marginLevel: 0,
                     currency: act.metadata.currency || 'USD',
-                    leverage: act.metadata.leverage || '1:500',
+                    leverage: normalizeLeverageLabel(act.metadata.leverage || '1:500'),
                     createdAt: act.created_at ? new Date(act.created_at).getTime() : Date.now(),
                   });
                 }

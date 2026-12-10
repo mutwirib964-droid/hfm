@@ -119,6 +119,7 @@ import {
   validateStopLossTakeProfit,
   calculatePipTargetPrices,
   getInstrumentPipSize,
+  normalizeLeverageLabel,
 } from './utils/contractSpecs';
 import {
   appendLedgerEntry,
@@ -5400,6 +5401,7 @@ export default function App() {
   }) => {
     const num = Math.floor(7000000 + Math.random() * 999999).toString();
     const nowTs = Date.now();
+    const safeLeverage = normalizeLeverageLabel(params.leverage);
     const newAcc: TradingAccount = {
       id: `acc-${nowTs}`,
       accountNumber: num,
@@ -5412,7 +5414,7 @@ export default function App() {
       freeMargin: params.type === 'Demo' ? 100000 : 0,
       marginLevel: 0,
       currency: params.currency,
-      leverage: params.leverage,
+      leverage: safeLeverage,
       createdAt: nowTs,
       lastActivityAt: nowTs,
     };

@@ -66,7 +66,7 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
   const [isSimulateOpen, setIsSimulateOpen] = useState<boolean>(false);
   const [simulateStatus, setSimulateStatus] = useState<'COMPLETED' | 'FAILED'>('COMPLETED');
   const [simulateAmountKes, setSimulateAmountKes] = useState<number>(2000);
-  const [simulatePhone, setSimulatePhone] = useState<string>('254712345678');
+  const [simulatePhone, setSimulatePhone] = useState<string>('');
   const [simulateReference, setSimulateReference] = useState<string>(() => `VTM-${Math.floor(100000 + Math.random() * 900000)}`);
   const [isSubmittingSim, setIsSubmittingSim] = useState<boolean>(false);
 
@@ -192,7 +192,7 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
             externalReference: extRef,
             amountKes: dep.amountKes || Math.round(dep.amountUsd * USD_KES),
             amountUsd: dep.amountUsd,
-            phone: '2547XXXXXXXX',
+            phone: 'Not provided',
             userEmail: dep.userEmail,
             userName: dep.userName,
             targetAccount: dep.accountNumber || 'VTM Wallet',
@@ -281,13 +281,13 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
         Amount: simulateAmountKes,
         MpesaReceiptNumber: receiptNumber,
         TransactionDate: Number(new Date().toISOString().replace(/\D/g, '').slice(0, 14)),
-        PhoneNumber: Number(cleanPhone || '254712345678'),
+        PhoneNumber: cleanPhone ? Number(cleanPhone) : undefined,
       },
       reference: simulateReference,
       external_reference: simulateReference,
       checkout_id: checkoutId,
       amount: simulateAmountKes,
-      phone: cleanPhone || '254712345678',
+      phone: cleanPhone || 'Not provided',
     };
 
     const newLogRecord: PayHeroTransactionAuditLog = {
@@ -296,8 +296,8 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
       checkoutId,
       amountKes: simulateAmountKes,
       amountUsd: Number((simulateAmountKes / USD_KES).toFixed(2)),
-      phone: cleanPhone || '254712345678',
-      userEmail: currentUser?.email || 'audit.tester@vtmmarkets.com',
+      phone: cleanPhone || 'Not provided',
+      userEmail: currentUser?.email || '',
       userName: currentUser?.name || 'Gateway Auditor',
       targetAccount: 'VTM Wallet',
       status: simulateStatus, // strictly 'COMPLETED' or 'FAILED'
@@ -590,7 +590,7 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
               Callback Endpoint: <code className="px-1.5 py-0.5 rounded bg-black/40 text-slate-300 font-mono text-[10px]">/api/payhero-callback</code>
             </span>
             <span>
-              Channel ID: <strong className={textPrimary}>10947</strong>
+              Gateway Channel: <strong className={textPrimary}>Server Env</strong>
             </span>
           </div>
           <div className="text-[10px] text-slate-500">
@@ -888,7 +888,7 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
                         </div>
                         <div className="text-[10px] text-slate-400 flex items-center gap-1 mt-0.5">
                           <Smartphone className="w-3 h-3 text-emerald-400" />
-                          <span>{log.phone || '254XXXXXXXXX'}</span>
+                          <span>{log.phone || 'Not provided'}</span>
                         </div>
                         <div className="text-[10px] text-slate-500 mt-0.5">
                           Target: {log.targetAccount || 'VTM Wallet'}
@@ -1179,7 +1179,7 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
                       selectedLogForModal.rawInitiationResponse || {
                         amount: selectedLogForModal.amountKes,
                         phone_number: selectedLogForModal.phone,
-                        channel_id: 10947,
+                        channel_id: 'SERVER_ENV',
                         provider: 'm-pesa',
                         external_reference: selectedLogForModal.reference,
                         callback_url: 'https://vtmmarkets.com/api/payhero-callback',
@@ -1335,7 +1335,7 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
                   type="text"
                   value={simulatePhone}
                   onChange={(e) => setSimulatePhone(e.target.value)}
-                  placeholder="254712345678"
+                  placeholder="Enter phone number"
                   className={`w-full px-3 py-2 rounded-lg border focus:outline-none focus:border-[#E51937] ${inputBg}`}
                 />
               </div>

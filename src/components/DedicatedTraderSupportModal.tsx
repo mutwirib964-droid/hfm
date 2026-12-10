@@ -9,7 +9,17 @@ import {
   Sparkles,
   Copy,
   Check,
+  Mail,
+  Phone,
+  ShieldCheck,
 } from 'lucide-react';
+import { LegalComplianceModal, ComplianceTab } from './LegalComplianceModal';
+import {
+  usePlatformCompliance,
+  PlatformComplianceData,
+  DEFAULT_PLATFORM_LICENSE,
+  DEFAULT_SUPPORT_CONTACT,
+} from '../data/platformCompliance';
 
 interface Message {
   id: string;
@@ -27,19 +37,25 @@ interface DedicatedTraderSupportModalProps {
 }
 
 const QUICK_PROMPTS = [
+  'What is VTM support email, phone & platform license?',
   'How do I deposit funds via Safaricom M-PESA?',
   'What is the minimum Bitcoin deposit & withdrawal?',
-  'How does the VTM Pro Live Chart execution work?',
   'Explain leverage, free margin & lot size rules',
+  'What are VTM Terms of Business & Trading Guidelines?',
   'How do automated Bots & EAs operate on my account?',
-  'What are the requirements for Trader Cashbacks?',
 ];
 
-function generateInstitutionalAnswer(query: string, user?: any): string {
+function generateInstitutionalAnswer(
+  query: string,
+  user?: any,
+  compliance?: PlatformComplianceData
+): string {
   const q = (query || '').toLowerCase();
+  const license = compliance?.license || DEFAULT_PLATFORM_LICENSE;
+  const support = compliance?.support || DEFAULT_SUPPORT_CONTACT;
 
   if (q.includes('m-pesa') || q.includes('mpesa') || (q.includes('deposit') && q.includes('phone'))) {
-    return `### Safaricom M-PESA Express STK Deposit Guide\n\n1. **Direct Funding**: Go to the **Wallet** tab or click the green **Deposit** button in the top navigation bar.\n2. **Select Account**: Choose whether to fund your **VTM One Wallet** or a specific **Live Trading Account**.\n3. **Enter Amount**: Minimum deposit is **$16.00 USD**.\n4. **STK Push**: Enter your Safaricom phone number (e.g. 07XXXXXXXX or 01XXXXXXXX). Your phone will receive an STK prompt to enter your M-PESA PIN.\n5. **Instant Credit**: Once confirmed, your balance is credited immediately with 0% processing fee.`;
+    return `### Safaricom M-PESA Express STK Deposit Guide\n\n1. **Direct Funding**: Go to the **Wallet** tab or click the green **Deposit** button in the top navigation bar.\n2. **Select Account**: Choose whether to fund your **VTM One Wallet** or a specific **Live Trading Account**.\n3. **Enter Amount**: Minimum deposit is **$16.00 USD**.\n4. **STK Push**: Enter your mobile money phone number. Your phone will receive an STK prompt to enter your M-PESA PIN.\n5. **Instant Credit**: Once confirmed, your balance is credited immediately with 0% processing fee.`;
   }
 
   if (q.includes('bitcoin') || q.includes('crypto') || q.includes('btc') || q.includes('usdt') || q.includes('eth')) {
@@ -74,11 +90,35 @@ function generateInstitutionalAnswer(query: string, user?: any): string {
     return `### Account Verification (KYC) & 2FA Security\n\n- **KYC Verification**: Open the **Accounts -> Verification** tab to view your verified profile and KYC status.\n- **Two-Factor Authentication (2FA)**: Enable Google Authenticator or SMS 2FA in the **Security & 2FA** settings to protect sign-ins and withdrawals.`;
   }
 
-  if (q.includes('hello') || q.includes('hi') || q.includes('help') || q.includes('support')) {
-    return `### Welcome to VTM Dedicated Trader Support\n\nHello **${user?.name || 'Trader'}**! Our 24/7 Priority Execution Desk is online and ready to help.\n\nYou can ask me about:\n- **Deposits & Withdrawals** (M-PESA STK min $16, withdrawals min $35 with 3s auto-completion)\n- **Lot Size & Margin Requirements** ($10 minimum balance per 0.01 lot, Free Margin protection)\n- **Bots & EAs**, **Live Charts**, or **Account Settings**.\n\nType any question below and I will answer immediately!`;
+  if (
+    q.includes('license') ||
+    q.includes('licence') ||
+    q.includes('regulat') ||
+    q.includes('email') ||
+    q.includes('phone') ||
+    q.includes('contact') ||
+    q.includes('call')
+  ) {
+    const licenseLine = license.licenseNumber
+      ? `**${license.licenseNumber}**${license.primaryRegulator ? ` (${license.primaryRegulator})` : ''}`
+      : 'Configured via server environment';
+    const clearingLine = [license.secondaryLicenseNumber, license.leiCode ? `LEI: \`${license.leiCode}\`` : '']
+      .filter(Boolean)
+      .join(' · ') || 'Configured via server environment';
+    return `### VTM Markets Official License & Support Channels\n\n- **Entity**: ${license.entityName}\n- **Primary License**: ${licenseLine}\n- **Liquidity Clearing Ref**: ${clearingLine}\n- **24/7 Support Email**: **${support.supportEmail || 'Configured via server environment'}**\n- **Compliance & KYC Email**: **${support.complianceEmail || 'Configured via server environment'}**\n- **International Desk Phone**: **${support.globalPhone || 'Configured via server environment'}**\n- **Priority Client & Funding Desk**: **${support.regionalPhone || 'Configured via server environment'}**\n\nYou can also click **${license.licenseNumber ? `License (${license.licenseNumber})` : 'Platform License'}** or **Terms & Guidelines** in the bar above to inspect the full regulatory certificate and policies.`;
   }
 
-  return `### VTM Priority Execution Desk Response\n\nThank you for your inquiry regarding **"${query}"**.\n\n- **Account Status**: Active session under **${user?.name || 'Trader'}** (${user?.email || 'Verified Client'}).\n- **Trading Rules**: Ensure your **Free Margin is above $0.00** and your **Account Balance** supports your selected lot size (at least **$10.00 per 0.01 lot**).\n- **Funding & Payouts**: Deposits start from **$16.00** (instant credit), and withdrawals start from **$35.00** (3-second pending to automatic completion).\n- **Trade History**: Your latest 20 closed trades are visible under the **Positions -> Closed** tab.\n\nPlease let us know if you would like specific details on deposits, withdrawals, lot sizes, or EAs!`;
+  if (q.includes('term') || q.includes('guideline') || q.includes('policy') || q.includes('rule')) {
+    return `### VTM Markets Terms of Business & Trading Guidelines\n\n1. **Deposits**: Safaricom M-PESA Express STK min **$16.00 USD**; Bitcoin/Crypto min **$50.00 USD**. Up to 4 unsuccessful attempts per day trigger a 24-hour deposit suspension (resets daily).\n2. **Withdrawals**: Minimum **$35.00 USD** with 0% fee and account password verification.\n3. **Margin & Lot Capital**: At least **$10.00 USD** balance/free margin per **0.01 lot**, zero free margin lock at **$0.00**, and automatic Negative Balance Protection.\n4. **Security**: Passwords are scrypt-hashed server-side and registration phone numbers are integrity-locked.\n\nClick **Terms & Guidelines** in the header bar above to view every clause.`;
+  }
+
+  if (q.includes('hello') || q.includes('hi') || q.includes('help') || q.includes('support')) {
+    const phonesText = [support.globalPhone, support.regionalPhone].filter(Boolean).join(' / ') || 'Configured via server environment';
+    return `### Welcome to VTM Dedicated Trader Support\n\nHello **${user?.name || 'Trader'}**! Our 24/7 Priority Execution Desk is online and ready to help.\n\n- **Support Email**: **${support.supportEmail || 'Configured via server environment'}**\n- **Support Phones**: **${phonesText}**\n- **Platform License**: **${license.licenseNumber || 'Platform License tab'}**\n\nAsk me about **Deposits & Withdrawals**, **Lot Size & Margin Rules**, **Bots & EAs**, or **Terms & Guidelines**!`;
+  }
+
+  const directLine = [support.supportEmail, support.regionalPhone].filter(Boolean).join(' · ') || 'Available in Platform Support tab';
+  return `### VTM Priority Execution Desk Response\n\nThank you for your inquiry regarding **"${query}"**.\n\n- **Account Status**: Active session under **${user?.name || 'Trader'}** (${user?.email || 'Verified Client'}).\n- **Direct Support**: **${directLine}**\n- **Trading Rules**: Ensure your **Free Margin is above $0.00** and your **Account Balance** supports your selected lot size (at least **$10.00 per 0.01 lot**).\n- **Funding & Payouts**: Deposits start from **$16.00**, and withdrawals start from **$35.00**.\n\nPlease let us know if you would like specific details on deposits, withdrawals, license credentials, or platform guidelines!`;
 }
 
 export const DedicatedTraderSupportModal: React.FC<DedicatedTraderSupportModalProps> = ({
@@ -99,6 +139,9 @@ export const DedicatedTraderSupportModal: React.FC<DedicatedTraderSupportModalPr
   const [inputValue, setInputValue] = useState('');
   const [isTyping, setIsTyping] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [legalModalTab, setLegalModalTab] = useState<ComplianceTab | null>(null);
+  const compliance = usePlatformCompliance();
+  const { license, support } = compliance;
 
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -131,7 +174,7 @@ export const DedicatedTraderSupportModal: React.FC<DedicatedTraderSupportModalPr
 
     setTimeout(() => {
       try {
-        const answer = generateInstitutionalAnswer(query, currentUser);
+        const answer = generateInstitutionalAnswer(query, currentUser, compliance);
         const aiMsg: Message = {
           id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           sender: 'ai',
@@ -245,6 +288,65 @@ export const DedicatedTraderSupportModal: React.FC<DedicatedTraderSupportModalPr
           >
             <X className="w-5 h-5" />
           </button>
+        </div>
+
+        {/* Official Contact & Regulatory Governance Bar */}
+        <div
+          className={`px-4 sm:px-6 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0 ${
+            isDarkMode ? 'border-neutral-800 bg-[#10131A] text-neutral-300' : 'border-slate-200 bg-slate-100/70 text-slate-700'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            {support.supportEmail ? (
+              <a
+                href={`mailto:${support.supportEmail}`}
+                className="inline-flex items-center gap-1.5 font-mono font-semibold hover:underline"
+              >
+                <Mail className="w-3.5 h-3.5 text-[#E51937] shrink-0" />
+                <span>{support.supportEmail}</span>
+              </a>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-neutral-400">
+                <Mail className="w-3.5 h-3.5 text-[#E51937] shrink-0" />
+                <span>Support Email via Server Env</span>
+              </span>
+            )}
+            {support.globalPhone && (
+              <a
+                href={`tel:${support.globalPhone.replace(/\s+/g, '')}`}
+                className="inline-flex items-center gap-1.5 font-mono tabular-nums font-semibold hover:underline"
+              >
+                <Phone className="w-3.5 h-3.5 text-[#E51937] shrink-0" />
+                <span>{support.globalPhone}</span>
+              </a>
+            )}
+            {support.regionalPhone && (
+              <a
+                href={`tel:${support.regionalPhone.replace(/\s+/g, '')}`}
+                className="inline-flex items-center gap-1 font-mono tabular-nums font-semibold hover:underline"
+              >
+                <span>{support.regionalPhone}</span>
+              </a>
+            )}
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setLegalModalTab('license')}
+              className="inline-flex items-center gap-1 font-semibold text-[#E51937] hover:underline cursor-pointer whitespace-nowrap"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>{license.licenseNumber ? `License (${license.licenseNumber})` : 'Platform License'}</span>
+            </button>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => setLegalModalTab('guidelines')}
+              className="font-semibold text-[#E51937] hover:underline cursor-pointer whitespace-nowrap"
+            >
+              Terms &amp; Guidelines
+            </button>
+          </div>
         </div>
 
         {/* Message Stream */}
@@ -405,6 +507,13 @@ export const DedicatedTraderSupportModal: React.FC<DedicatedTraderSupportModalPr
           </button>
         </div>
       </div>
+
+      <LegalComplianceModal
+        isOpen={legalModalTab !== null}
+        onClose={() => setLegalModalTab(null)}
+        initialTab={legalModalTab || 'license'}
+        isDarkMode={isDarkMode}
+      />
     </div>
   );
 };

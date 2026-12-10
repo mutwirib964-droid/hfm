@@ -3,6 +3,7 @@ import { UserAuthProfile } from '../types/botTypes';
 import { INITIAL_ACCOUNTS, INITIAL_TRANSACTIONS } from '../data/initialData';
 import { supabaseService } from '../services/supabaseService';
 import { getUsdKesRate, getUsdKesWithdrawRate } from '../services/payheroService';
+import { normalizeLeverageLabel } from './contractSpecs';
 
 export interface UserFinancialState {
   walletBalance: number;
@@ -861,8 +862,8 @@ export function ensureDefaultPlatformRegistry(): Record<string, UserAuthProfile>
           name: info.name || formatDisplayNameFromEmailOrQuery(cleanEmail),
           phoneNumber: '',
           phone: '',
-          countryCode: '+254',
-          countryName: 'Kenya',
+          countryCode: '+44',
+          countryName: 'United Kingdom',
           accountNumber: info.accountNumber || deterministicAccountNumberFromEmail(cleanEmail),
           role: 'normal',
           isLoggedIn: true,
@@ -1421,8 +1422,8 @@ export function bulkImportUsersLocally(rawUsersList: any[]): number {
         name: raw.name || existing.name || cleanEmail.split('@')[0],
         phoneNumber: safePhone,
         phone: safePhone,
-        countryCode: raw.country_code || raw.countryCode || existing.countryCode || '+254',
-        countryName: raw.country_name || raw.countryName || existing.countryName || 'Kenya',
+        countryCode: raw.country_code || raw.countryCode || existing.countryCode || '+44',
+        countryName: raw.country_name || raw.countryName || existing.countryName || 'United Kingdom',
         accountNumber: accNum,
         role: safeRole,
         isLoggedIn: true,
@@ -2105,8 +2106,8 @@ export function resolveSearchedUserMetric(rawQuery: string): PlatformUserMetric 
     name: resolvedName,
     phoneNumber: '',
     phone: '',
-    countryCode: '+254',
-    countryName: 'Kenya',
+    countryCode: '+44',
+    countryName: 'United Kingdom',
     accountNumber: deterministicAccountNumberFromEmail(canonicalEmail),
     role: 'normal',
     isLoggedIn: true,
@@ -2711,7 +2712,7 @@ export function adminUpdateUserAccount(
               accountUpdates.newEquity !== undefined
                 ? Number(accountUpdates.newEquity.toFixed(2))
                 : nextBal,
-            leverage: accountUpdates.newLeverage || acc.leverage,
+            leverage: normalizeLeverageLabel(accountUpdates.newLeverage || acc.leverage),
           };
         }
         return acc;

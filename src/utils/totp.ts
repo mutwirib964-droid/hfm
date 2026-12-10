@@ -34,7 +34,11 @@ export function generateBase32Secret(seedEmail?: string): string {
     }
     return secret;
   } catch {
-    return 'JBSWY3DPEHPK3PXP';
+    let fallback = '';
+    for (let i = 0; i < 16; i++) {
+      fallback += BASE32_ALPHABET[Math.floor(Math.random() * 32)];
+    }
+    return fallback;
   }
 }
 
@@ -45,7 +49,7 @@ export function formatSecretForDisplay(secret: string): string {
 
 export function loadUser2FAState(email?: string | null): User2FAState {
   if (!email) {
-    return { enabled: false, secret: 'JBSWY3DPEHPK3PXP' };
+    return { enabled: false, secret: generateBase32Secret() };
   }
   try {
     const raw = localStorage.getItem(get2FAStorageKey(email));

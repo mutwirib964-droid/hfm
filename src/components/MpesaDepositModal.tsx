@@ -108,7 +108,7 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
   // Input states - Minimum deposit is strictly $16
   const [amountInput, setAmountInput] = useState<string>('16');
   const [selectedCountryCode, setSelectedCountryCode] = useState<string>(
-    currentUser?.countryCode || '+254'
+    currentUser?.countryCode || '+44'
   );
   const activeCountryCfg = getCountryByCode(selectedCountryCode);
   const [phoneInput, setPhoneInput] = useState<string>('');
@@ -1541,7 +1541,7 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
                     Deposit Address ({activeCryptoConfig.symbol}):
                   </span>
                   <div className="p-2.5 rounded-lg bg-white dark:bg-black/50 border border-slate-300 dark:border-neutral-700 font-mono text-[11px] sm:text-xs break-all text-slate-800 dark:text-neutral-200 font-semibold select-all">
-                    {activeCryptoConfig.address || 'Sign in to load verified deposit address...'}
+                    {activeCryptoConfig.address || 'Deposit wallet address not configured in server environment.'}
                   </div>
                 </div>
 

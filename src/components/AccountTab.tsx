@@ -35,6 +35,8 @@ import {
 import { ProfileVerificationSection } from './ProfileVerificationSection';
 import { RiskPipCalculatorModal } from './RiskPipCalculatorModal';
 import { TradersRewardsModal } from './TradersRewardsModal';
+import { LegalComplianceModal, ComplianceTab } from './LegalComplianceModal';
+import { VTM_PLATFORM_LICENSE, VTM_SUPPORT_CONTACT } from '../data/platformCompliance';
 import { UserRole, UserAuthProfile } from '../types/botTypes';
 
 interface AccountTabProps {
@@ -81,6 +83,7 @@ export const AccountTab: React.FC<AccountTabProps> = ({
 
   const [isRiskModalOpen, setIsRiskModalOpen] = useState(false);
   const [isRewardsModalOpen, setIsRewardsModalOpen] = useState(false);
+  const [legalModalTab, setLegalModalTab] = useState<ComplianceTab | null>(null);
 
   // Hidden Admin Role Assignment state (Only accessible by admin)
   const [showAdminRoleModal, setShowAdminRoleModal] = useState(false);
@@ -144,7 +147,7 @@ export const AccountTab: React.FC<AccountTabProps> = ({
       } else if (q.includes('withdraw') || q.includes('payout')) {
         reply = "Withdrawals are processed 24/7 directly to your original deposit method or verified M-Pesa/bank account. All withdrawals are approved and dispatched promptly with zero platform deduction.";
       } else if (q.includes('spread') || q.includes('leverage') || q.includes('fee')) {
-        reply = "VTM Markets provides raw ECN spreads from 0.0 pips and flexible leverage up to 1:2000 across major currencies, gold, crypto, and global indices with institutional execution speeds.";
+        reply = "VTM Markets provides raw ECN spreads from 0.0 pips and flexible leverage from 1:50 up to 1:500 across major currencies, gold, crypto, and global indices with institutional execution speeds.";
       } else if (q.includes('bot') || q.includes('ea') || q.includes('algo') || q.includes('automate')) {
         reply = "Our quantitative Expert Advisor (EA) bots execute systematic multi-trade strategies with automated take-profit and stop-loss parameters. You can deploy or configure bot parameters anytime from the Bots tab.";
       } else if (q.includes('verify') || q.includes('kyc') || q.includes('document') || q.includes('id')) {
@@ -548,6 +551,68 @@ export const AccountTab: React.FC<AccountTabProps> = ({
               })}
             </div>
           )}
+
+          {/* Platform License, Support Contact & Governance Strip */}
+          <div
+            className={`mt-2 p-4 rounded-xl border flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs ${
+              isDarkMode ? 'bg-[#161920] border-neutral-800 text-neutral-300' : 'bg-white border-slate-200 text-slate-700 shadow-xs'
+            }`}
+          >
+            <div className="space-y-1">
+              <div className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                {VTM_PLATFORM_LICENSE.entityName} · FSA License {VTM_PLATFORM_LICENSE.licenseNumber}
+              </div>
+              <div className={`text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1 ${isDarkMode ? 'text-neutral-400' : 'text-slate-500'}`}>
+                <a href={`mailto:${VTM_SUPPORT_CONTACT.supportEmail}`} className="font-mono hover:underline">
+                  {VTM_SUPPORT_CONTACT.supportEmail}
+                </a>
+                <span aria-hidden="true">·</span>
+                <a href={`tel:${VTM_SUPPORT_CONTACT.globalPhone.replace(/\s+/g, '')}`} className="font-mono tabular-nums hover:underline">
+                  {VTM_SUPPORT_CONTACT.globalPhone}
+                </a>
+                <span aria-hidden="true">·</span>
+                <a href={`tel:${VTM_SUPPORT_CONTACT.regionalPhone.replace(/\s+/g, '')}`} className="font-mono tabular-nums hover:underline">
+                  {VTM_SUPPORT_CONTACT.regionalPhone}
+                </a>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('license')}
+                className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                  isDarkMode
+                    ? 'bg-neutral-900 border-neutral-700 text-neutral-200 hover:border-neutral-600'
+                    : 'bg-slate-50 border-slate-300 text-slate-800 hover:bg-slate-100'
+                }`}
+              >
+                Platform License
+              </button>
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('terms')}
+                className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                  isDarkMode
+                    ? 'bg-neutral-900 border-neutral-700 text-neutral-200 hover:border-neutral-600'
+                    : 'bg-slate-50 border-slate-300 text-slate-800 hover:bg-slate-100'
+                }`}
+              >
+                Terms of Business
+              </button>
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('guidelines')}
+                className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                  isDarkMode
+                    ? 'bg-neutral-900 border-neutral-700 text-neutral-200 hover:border-neutral-600'
+                    : 'bg-slate-50 border-slate-300 text-slate-800 hover:bg-slate-100'
+                }`}
+              >
+                Trading Guidelines
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -643,10 +708,12 @@ export const AccountTab: React.FC<AccountTabProps> = ({
                       : 'bg-slate-50 border-slate-300 text-slate-900'
                   }`}
                 >
+                  <option value="50">1:50</option>
                   <option value="100">1:100</option>
+                  <option value="200">1:200</option>
+                  <option value="300">1:300</option>
+                  <option value="400">1:400</option>
                   <option value="500">1:500</option>
-                  <option value="1000">1:1000</option>
-                  <option value="2000">1:2000</option>
                 </select>
               </div>
             </div>
@@ -1001,13 +1068,31 @@ export const AccountTab: React.FC<AccountTabProps> = ({
                 </span>
               </div>
             </div>
-            <span
-              className={`text-[10px] px-2 py-0.5 rounded font-mono ${
-                isDarkMode ? 'bg-neutral-800 text-neutral-300' : 'bg-slate-200 text-slate-700'
-              }`}
-            >
-              EN / AR / ES / FR
-            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <a
+                href={`mailto:${VTM_SUPPORT_CONTACT.supportEmail}`}
+                className={`text-[10px] px-2 py-0.5 rounded font-mono hover:underline ${
+                  isDarkMode ? 'bg-neutral-800 text-neutral-200' : 'bg-slate-200 text-slate-800'
+                }`}
+              >
+                {VTM_SUPPORT_CONTACT.supportEmail}
+              </a>
+              <a
+                href={`tel:${VTM_SUPPORT_CONTACT.regionalPhone.replace(/\s+/g, '')}`}
+                className={`text-[10px] px-2 py-0.5 rounded font-mono tabular-nums hover:underline ${
+                  isDarkMode ? 'bg-neutral-800 text-neutral-200' : 'bg-slate-200 text-slate-800'
+                }`}
+              >
+                {VTM_SUPPORT_CONTACT.regionalPhone}
+              </a>
+              <button
+                type="button"
+                onClick={() => setLegalModalTab('license')}
+                className="text-[10px] font-semibold text-[#E51937] hover:underline cursor-pointer"
+              >
+                License &amp; Guidelines
+              </button>
+            </div>
           </div>
 
           {/* Messages scroll */}
@@ -1168,10 +1253,12 @@ export const AccountTab: React.FC<AccountTabProps> = ({
                     : 'bg-white border-slate-300 text-slate-900'
                 }`}
               >
+                <option value="1:50">1:50 (Minimum)</option>
                 <option value="1:100">1:100 (Conservative)</option>
-                <option value="1:500">1:500 (Standard)</option>
-                <option value="1:1000">1:1000 (Flexible)</option>
-                <option value="1:2000">1:2000 (Maximum Dynamic)</option>
+                <option value="1:200">1:200 (Balanced)</option>
+                <option value="1:300">1:300 (Moderate)</option>
+                <option value="1:400">1:400 (Active)</option>
+                <option value="1:500">1:500 (Maximum)</option>
               </select>
             </div>
 
@@ -1280,6 +1367,14 @@ export const AccountTab: React.FC<AccountTabProps> = ({
         isOpen={isRewardsModalOpen}
         onClose={() => setIsRewardsModalOpen(false)}
         isDarkMode={isDarkMode}
+      />
+
+      <LegalComplianceModal
+        isOpen={legalModalTab !== null}
+        onClose={() => setLegalModalTab(null)}
+        initialTab={legalModalTab || 'license'}
+        isDarkMode={isDarkMode}
+        onOpenLiveChat={() => setActiveSubView('support')}
       />
     </div>
   );

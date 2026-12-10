@@ -356,11 +356,12 @@ export const RiskPipCalculatorModal: React.FC<RiskPipCalculatorModalProps> = ({
                   isDarkMode ? 'bg-neutral-900 border-neutral-700 text-white' : 'bg-slate-50 border-slate-300 text-slate-900'
                 }`}
               >
+                <option value={50}>1:50 (Minimum)</option>
                 <option value={100}>1:100</option>
                 <option value={200}>1:200</option>
-                <option value={500}>1:500 (Standard)</option>
-                <option value={1000}>1:1000</option>
-                <option value={2000}>1:2000 (Max VTM)</option>
+                <option value={300}>1:300</option>
+                <option value={400}>1:400</option>
+                <option value={500}>1:500 (Maximum)</option>
               </select>
             </div>
           </div>
