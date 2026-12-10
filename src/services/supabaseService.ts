@@ -4401,6 +4401,7 @@ class SupabaseService {
       let cloudLastUpdatedMs = 0;
       let cloudWalletBalance: number | undefined = undefined;
       let cloudTransactions: Transaction[] = [];
+      let existingRowUserKey: string | null = null;
 
       // Build OR query clauses
       const orClauses = [`user_key.eq.${encodeURIComponent(userKey)}`];
@@ -4414,13 +4415,20 @@ class SupabaseService {
       // Fetch current cloud accounts, transactions, and high-resolution last_updated timestamp to prevent stale state drift
       try {
         const existingRes = await this.proxyRest(
-          `vtm_user_finances?or=(${orClauses.join(',')})&select=accounts,wallet_balance,transactions,last_updated&order=last_updated.desc`,
+          `vtm_user_finances?or=(${orClauses.join(',')})&select=user_key,accounts,wallet_balance,transactions,last_updated&order=last_updated.desc`,
           { method: 'GET' },
           4000
         );
         if (existingRes.ok) {
           const existingRows = await existingRes.json();
           if (Array.isArray(existingRows) && existingRows.length > 0) {
+            const preferredRow =
+              existingRows.find((r: any) => r?.user_key === userKey) ||
+              existingRows.find((r: any) => r?.user_key === user.id) ||
+              existingRows[0];
+            if (preferredRow?.user_key && typeof preferredRow.user_key === 'string') {
+              existingRowUserKey = preferredRow.user_key.trim();
+            }
             for (const row of existingRows) {
               if (row?.last_updated) {
                 const rowTime = new Date(row.last_updated).getTime();
@@ -4526,7 +4534,7 @@ class SupabaseService {
       const cappedMergedTxs = mergedTransactions.slice(0, 100);
 
       const payload = {
-        user_key: userKey,
+        user_key: existingRowUserKey || userKey,
         user_email: cleanEmail,
         user_name: user.name || '',
         wallet_balance: finalWalletBalance,

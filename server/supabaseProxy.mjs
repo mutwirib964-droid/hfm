@@ -1134,7 +1134,11 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
           const existingUserLookup = await lookupSupabaseUserRow(cleanSessionEmail).catch(() => ({ row: null }));
           const authoritativeRole = existingUserLookup.row?.role === 'marketer' ? 'marketer' : 'normal';
           forwardBody = enforceBodyOwnership(forwardBody, (row) => {
-            row.email = cleanSessionEmail;
+            if (restMethod === 'PATCH') {
+              delete row.email;
+            } else {
+              row.email = cleanSessionEmail;
+            }
             row.role = authoritativeRole;
             delete row.password_hash; // Use auth_register/change-password, not arbitrary raw patch
             if (existingPhone) {
@@ -1155,12 +1159,18 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
           params.delete('user_key');
           params.set('or', safeOrFilter);
         }
-        if (restMethod === 'POST' || restMethod === 'PATCH') {
+        if (restMethod === 'POST') {
           forwardBody = enforceBodyOwnership(forwardBody, (row) => {
             row.user_email = cleanSessionEmail;
             if (!row.user_key || (row.user_key !== cleanUid && row.user_key !== cleanSessionEmail)) {
               row.user_key = cleanUid || cleanSessionEmail;
             }
+            return row;
+          });
+        } else if (restMethod === 'PATCH') {
+          forwardBody = enforceBodyOwnership(forwardBody, (row) => {
+            row.user_email = cleanSessionEmail;
+            delete row.user_key; // Never mutate PK user_key across multi-row PATCH (prevents 23505 vtm_user_finances_pkey)
             return row;
           });
         }
