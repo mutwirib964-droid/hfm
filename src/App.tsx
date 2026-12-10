@@ -782,9 +782,12 @@ export default function App() {
                   });
                 }
               }
-              const merged = Array.from(byId.values())
-                .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-                .slice(0, 200);
+              const merged = mergeGlobalBroadcasts(
+                Array.from(byId.values())
+                  .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+                  .slice(0, 200),
+                remote.profile
+              );
               saveUserNotificationsToStorage(remote.profile, merged, remoteNotifsTs || Date.now());
               return merged;
             });
@@ -1692,13 +1695,20 @@ export default function App() {
   };
 
   const mergeGlobalBroadcasts = (
-    list: Array<{ id: string; title: string; time: string; read: boolean; createdAt?: number }>
+    list: Array<{ id: string; title: string; time: string; read: boolean; createdAt?: number }>,
+    user?: UserAuthProfile | null
   ) => {
     try {
       const raw = localStorage.getItem('vtm_global_broadcasts');
       if (raw) {
         const broadcasts = JSON.parse(raw);
         if (Array.isArray(broadcasts)) {
+          let userCreatedAt = user?.createdAt || 0;
+          if (!userCreatedAt && user?.email) {
+            const reg = findRegisteredUser(user.email);
+            if (reg?.createdAt) userCreatedAt = reg.createdAt;
+          }
+
           const byId = new Map<string, { id: string; title: string; time: string; read: boolean; createdAt?: number }>();
           for (const item of list) {
             if (item && item.id) byId.set(item.id, item);
@@ -1706,6 +1716,11 @@ export default function App() {
           let added = false;
           for (const b of broadcasts) {
             if (b && b.id && b.title) {
+              const broadcastTs = b.createdAt || 0;
+              // If user registered after this broadcast was sent, do not show it to them
+              if (userCreatedAt > 0 && broadcastTs > 0 && userCreatedAt > broadcastTs + 5000) {
+                continue;
+              }
               if (!byId.has(b.id)) {
                 byId.set(b.id, {
                   id: b.id,
@@ -1738,13 +1753,13 @@ export default function App() {
           const filtered = parsed.filter(
             (n) => n && n.id && n.title && !String(n.title).toLowerCase().includes('signed out')
           );
-          return mergeGlobalBroadcasts(filtered);
+          return mergeGlobalBroadcasts(filtered, user);
         }
       }
     } catch {
       // ignore
     }
-    return mergeGlobalBroadcasts([]);
+    return mergeGlobalBroadcasts([], user);
   };
 
   const getNotificationsUpdatedStorageKey = (user?: UserAuthProfile | null) => {
