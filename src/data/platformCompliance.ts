@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react';
+
 export interface PlatformLicenseRecord {
   entityName: string;
   tradingName: string;
@@ -21,6 +23,11 @@ export interface PlatformSupportContact {
   regionalPhone: string;
   deskHours: string;
   responseSla: string;
+}
+
+export interface PlatformComplianceData {
+  license: PlatformLicenseRecord;
+  support: PlatformSupportContact;
 }
 
 export const VTM_PLATFORM_LICENSE: PlatformLicenseRecord = {
@@ -47,6 +54,87 @@ export const VTM_SUPPORT_CONTACT: PlatformSupportContact = {
   deskHours: '24/7 Priority Client & Funding Desk',
   responseSla: 'Under 5 minutes on Live Desk · Under 2 hours via Email',
 };
+
+export const DEFAULT_PLATFORM_LICENSE: PlatformLicenseRecord = VTM_PLATFORM_LICENSE;
+export const DEFAULT_SUPPORT_CONTACT: PlatformSupportContact = VTM_SUPPORT_CONTACT;
+
+let cachedCompliance: PlatformComplianceData | null = null;
+let inFlightCompliancePromise: Promise<PlatformComplianceData> | null = null;
+
+export async function fetchPlatformCompliance(): Promise<PlatformComplianceData> {
+  if (cachedCompliance) return cachedCompliance;
+  if (inFlightCompliancePromise) return inFlightCompliancePromise;
+
+  inFlightCompliancePromise = (async () => {
+    try {
+      const response = await fetch('/api/platform-compliance', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) {
+        return {
+          license: VTM_PLATFORM_LICENSE,
+          support: VTM_SUPPORT_CONTACT,
+        };
+      }
+      const payload = await response.json();
+      const data: PlatformComplianceData = {
+        license: {
+          ...VTM_PLATFORM_LICENSE,
+          ...(payload?.license && typeof payload.license === 'object' ? payload.license : {}),
+        },
+        support: {
+          ...VTM_SUPPORT_CONTACT,
+          ...(payload?.support && typeof payload.support === 'object' ? payload.support : {}),
+        },
+      };
+      cachedCompliance = data;
+      return data;
+    } catch {
+      return {
+        license: VTM_PLATFORM_LICENSE,
+        support: VTM_SUPPORT_CONTACT,
+      };
+    } finally {
+      inFlightCompliancePromise = null;
+    }
+  })();
+
+  return inFlightCompliancePromise;
+}
+
+export function usePlatformCompliance(): PlatformComplianceData & { isLoading: boolean } {
+  const [data, setData] = useState<PlatformComplianceData>(() =>
+    cachedCompliance || {
+      license: VTM_PLATFORM_LICENSE,
+      support: VTM_SUPPORT_CONTACT,
+    }
+  );
+  const [isLoading, setIsLoading] = useState<boolean>(!cachedCompliance);
+
+  useEffect(() => {
+    let mounted = true;
+    if (cachedCompliance) {
+      setData(cachedCompliance);
+      setIsLoading(false);
+      return;
+    }
+    fetchPlatformCompliance().then((resolved) => {
+      if (!mounted) return;
+      setData(resolved);
+      setIsLoading(false);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  return {
+    license: data.license,
+    support: data.support,
+    isLoading,
+  };
+}
 
 export interface PolicySection {
   title: string;
