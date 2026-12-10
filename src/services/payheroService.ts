@@ -6,6 +6,7 @@
 export interface DepositSuspensionState {
   suspended: boolean;
   failedAttempts: number;
+  attemptDateKey?: string;
   maxAttempts: number;
   remainingAttempts: number;
   remainingMs: number;
@@ -279,17 +280,39 @@ export function formatDepositSuspensionCountdown(
   };
 }
 
+function getClientDepositDayKey(ts: number = Date.now()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Nairobi',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(ts));
+  } catch {
+    return new Date(ts + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  }
+}
+
 export function getCachedDepositSuspension(userEmail?: string): DepositSuspensionState {
   if (typeof window === 'undefined') {
     return formatDepositSuspensionCountdown(null, Date.now(), 0, null);
   }
   const key = resolveDepositSuspensionStorageKey(userEmail);
+  const todayKey = getClientDepositDayKey(Date.now());
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return formatDepositSuspensionCountdown(null, Date.now(), 0, null);
     const parsed = JSON.parse(raw);
     const until = parsed?.suspendedUntil ? Number(parsed.suspendedUntil) : null;
     if (until && Date.now() >= until) {
+      localStorage.removeItem(key);
+      return formatDepositSuspensionCountdown(null, Date.now(), 0, null);
+    }
+    const isNewDayWithoutSuspension =
+      (!until || Date.now() >= until) &&
+      typeof parsed?.attemptDateKey === 'string' &&
+      parsed.attemptDateKey !== todayKey;
+    if (isNewDayWithoutSuspension) {
       localStorage.removeItem(key);
       return formatDepositSuspensionCountdown(null, Date.now(), 0, null);
     }
@@ -314,6 +337,7 @@ export function saveCachedDepositSuspension(
     info?.failedAttempts ?? 0,
     info?.suspendedAt ?? null
   );
+  const dayKey = info?.attemptDateKey || getClientDepositDayKey(Date.now());
   if (typeof window !== 'undefined') {
     const key = resolveDepositSuspensionStorageKey(userEmail);
     try {
@@ -324,6 +348,7 @@ export function saveCachedDepositSuspension(
             suspendedAt: formatted.suspendedAt,
             suspendedUntil: formatted.suspendedUntil,
             failedAttempts: formatted.failedAttempts,
+            attemptDateKey: dayKey,
             updatedAt: Date.now(),
           })
         );

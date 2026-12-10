@@ -1024,9 +1024,6 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
               <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
                 {liveSuspension.message}
               </h3>
-              <p className="text-xs text-slate-600 dark:text-neutral-400 max-w-sm mx-auto leading-relaxed">
-                Deposits have been suspended for 24 hours after 4 unsuccessful transaction attempts. You will be able to deposit again automatically when the countdown ends.
-              </p>
             </div>
 
             <div

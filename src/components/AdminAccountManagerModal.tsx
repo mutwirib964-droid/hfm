@@ -174,50 +174,67 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
 
   const selectedUserEmailRef = useRef(selectedUserEmail);
   selectedUserEmailRef.current = selectedUserEmail;
+  const inFlightSyncRef = useRef<Promise<void> | null>(null);
 
   // Fetch all real users & finances from Supabase and replace local cache with authoritative Supabase state
   const syncFromSupabaseCloud = useCallback(async () => {
-    setIsSyncingCloud(true);
-    try {
-      if (!supabaseService.isConfigured()) {
-        await supabaseService.initServerConfig();
-      }
-      const cloudData = await supabaseService.fetchAllPlatformUsersAndFinances();
-      if (cloudData) {
-        replaceLocalRegistryWithSupabase(
-          cloudData.users,
-          cloudData.financesByEmail,
-          cloudData.openTradesByEmail,
-          cloudData.cloudReferralsData
-        );
-        setCloudSyncWarning(null);
-      } else {
-        setCloudSyncWarning(
-          'Unable to sync latest users from the cloud database. Displayed counts may be cached on this device — tap Refresh Data.'
-        );
-      }
-    } catch (e) {
-      console.warn('Admin cloud sync notice:', e);
-      setCloudSyncWarning(
-        'Cloud database sync interrupted. Displayed counts may differ from live totals — tap Refresh Data.'
-      );
-    } finally {
-      const updatedMetrics = loadLocalAdminMetrics();
-      setHasSyncedCloudOnce(true);
-      setIsSyncingCloud(false);
-
-      const currentSelected = selectedUserEmailRef.current;
-      if (
-        updatedMetrics.length > 0 &&
-        (!currentSelected || !updatedMetrics.some((m) => m.user.email.toLowerCase() === currentSelected))
-      ) {
-        const firstClient =
-          updatedMetrics.find((m) => !isAdminUser(m.user)) || updatedMetrics[0];
-        if (firstClient) {
-          handleSelectUserForEdit(firstClient.user.email);
-        }
-      }
+    if (inFlightSyncRef.current) {
+      return inFlightSyncRef.current;
     }
+
+    const runSync = (async () => {
+      setIsSyncingCloud(true);
+      try {
+        if (!supabaseService.isConfigured()) {
+          await supabaseService.initServerConfig();
+        }
+        const cloudData = await supabaseService.fetchAllPlatformUsersAndFinances();
+        if (cloudData) {
+          replaceLocalRegistryWithSupabase(
+            cloudData.users,
+            cloudData.financesByEmail,
+            cloudData.openTradesByEmail,
+            cloudData.cloudReferralsData
+          );
+          setCloudSyncWarning(null);
+        } else {
+          const detail = supabaseService.getLastAdminSyncError();
+          setCloudSyncWarning(
+            detail
+              ? `Database sync error: ${detail}. Displayed counts may be cached on this device — tap Retry Sync.`
+              : 'Unable to sync latest users from the cloud database. Displayed counts may be cached on this device — tap Refresh Data.'
+          );
+        }
+      } catch (e: any) {
+        console.warn('Admin cloud sync notice:', e);
+        const detail = supabaseService.getLastAdminSyncError() || e?.message;
+        setCloudSyncWarning(
+          detail
+            ? `Cloud database sync interrupted (${detail}). Displayed counts may differ from live totals — tap Retry Sync.`
+            : 'Cloud database sync interrupted. Displayed counts may differ from live totals — tap Refresh Data.'
+        );
+      } finally {
+        const updatedMetrics = loadLocalAdminMetrics();
+        setHasSyncedCloudOnce(true);
+        setIsSyncingCloud(false);
+
+        const currentSelected = selectedUserEmailRef.current;
+        if (
+          updatedMetrics.length > 0 &&
+          (!currentSelected || !updatedMetrics.some((m) => m.user.email.toLowerCase() === currentSelected))
+        ) {
+          const firstClient =
+            updatedMetrics.find((m) => !isAdminUser(m.user)) || updatedMetrics[0];
+          if (firstClient) {
+            handleSelectUserForEdit(firstClient.user.email);
+          }
+        }
+        inFlightSyncRef.current = null;
+      }
+    })();
+
+    inFlightSyncRef.current = runSync;
+    return runSync;
   }, [loadLocalAdminMetrics, handleSelectUserForEdit]);
 
   useEffect(() => {

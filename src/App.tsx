@@ -172,6 +172,7 @@ export default function App() {
   // App Navigation & View Modes
   const [activeTab, setActiveTab] = useState<ActiveTab>('markets');
   const [previousTab, setPreviousTab] = useState<ActiveTab>('markets');
+  const [hasVisitedTradeTab, setHasVisitedTradeTab] = useState<boolean>(false);
 
   const handleToggleAiIntelligence = useCallback(() => {
     if (activeTab === 'ai-analysis') {
@@ -301,6 +302,22 @@ export default function App() {
   const userRoleRef = useRef<UserRole>('normal');
   const userLedgerLengthRef = useRef<number>(0);
   const lastLocalFinancialUpdateRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!currentUser?.isLoggedIn) {
+      setHasVisitedTradeTab(false);
+      return;
+    }
+    if (activeTab === 'trade') {
+      setHasVisitedTradeTab(true);
+    }
+    if (activeTab === 'trade' || activeTab === 'markets') {
+      const rafId = window.requestAnimationFrame(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+  }, [activeTab, currentUser?.isLoggedIn]);
   const lastUserCashActionRef = useRef<number>(0);
   const lastKnownCloudWatermarksRef = useRef<{ bots: number; fin: number; trades: number }>({
     bots: 0,
@@ -7785,25 +7802,14 @@ export default function App() {
     }
   };
 
-  // Render Inner Content
+  const isPersistentMarketsOrTrade = activeTab === 'markets' || activeTab === 'trade';
+
+  // Render Inner Content (MarketsTab and TradeTab are kept mounted in <main> so live charts stay warm across tab switches)
   const renderTabContent = () => {
     switch (activeTab) {
       case 'markets':
-        return (
-          <MarketsTab
-            instruments={instruments}
-            onSelectInstrument={handleSelectInstrumentToTrade}
-            onQuickTrade={handleQuickTrade}
-            onToggleFavorite={handleToggleFavorite}
-            isDarkMode={isDarkMode}
-            tickStates={tickStates}
-            oneClickTrading={oneClickTrading}
-            priceAlerts={priceAlerts}
-            onOpenPriceAlert={handleOpenPriceAlertModal}
-            onExecuteMarketOrder={handleExecuteMarketOrder}
-            onNavigateToAi={() => setActiveTab('ai-analysis')}
-          />
-        );
+      case 'trade':
+        return null;
       case 'instrument-detail':
         return (
           <InstrumentDetailView
@@ -7902,38 +7908,6 @@ export default function App() {
             onToggleDrawdownProtection={() => handleUpdatePlatformSetting({ drawdownProtection: !drawdownProtection })}
             currentUser={currentUser}
             onSyncAllToSupabase={handleSyncAllToSupabase}
-          />
-        );
-      case 'trade':
-        return (
-          <TradeTab
-            instruments={instruments}
-            selectedSymbol={selectedSymbol}
-            onSelectSymbol={setSelectedSymbol}
-            candles={candles}
-            timeframe={timeframe}
-            onTimeframeChange={setTimeframe}
-            chartType={chartType}
-            onChartTypeChange={setChartType}
-            account={selectedAccount}
-            positions={positions.filter((p) => belongsToAccount(p, selectedAccount))}
-            pendingOrders={pendingOrders.filter((o) => belongsToAccount(o, selectedAccount))}
-            closedTrades={closedTrades.filter(
-              (c) => belongsToAccount(c, selectedAccount) && !String(c.id || '').startsWith('cl-bot-')
-            )}
-            onExecuteMarketOrder={handleExecuteMarketOrder}
-            onPlacePendingOrder={handlePlacePendingOrder}
-            onClosePosition={(id) => closePositionById(id, 'MANUAL')}
-            onCloseAllPositions={handleCloseAllPositions}
-            onCloseProfitablePositions={handleCloseProfitablePositions}
-            profitablePositionsCount={profitablePositionsCount}
-            onCancelPendingOrder={handleCancelPendingOrder}
-            onUpdatePositionTpSl={handleUpdatePositionTpSl}
-            isDarkMode={isDarkMode}
-            tickDirection={currentTickDirection}
-            isMobileFrame={isMobileFrame}
-            priceAlerts={priceAlerts}
-            onOpenPriceAlert={handleOpenPriceAlertModal}
           />
         );
       case 'hfcopy':
@@ -8054,22 +8028,11 @@ export default function App() {
           />
         );
       default:
-        return (
-          <MarketsTab
-            instruments={instruments}
-            onSelectInstrument={handleSelectInstrumentToTrade}
-            onQuickTrade={handleQuickTrade}
-            onToggleFavorite={handleToggleFavorite}
-            isDarkMode={isDarkMode}
-            tickStates={tickStates}
-            oneClickTrading={oneClickTrading}
-            priceAlerts={priceAlerts}
-            onOpenPriceAlert={handleOpenPriceAlertModal}
-            onExecuteMarketOrder={handleExecuteMarketOrder}
-          />
-        );
+        return null;
     }
   };
+
+  const activeTabContent = renderTabContent();
 
   // If user is not signed in, show the comprehensive VTM Landing Page
   if (!currentUser || !currentUser.isLoggedIn) {
@@ -8162,7 +8125,57 @@ export default function App() {
 
         {/* Scrollable Main Content - Full-width desktop responsive container with bottom padding for fixed mobile nav */}
         <main className="flex-1 overflow-y-auto no-scrollbar relative w-full px-2 sm:px-4 lg:px-6 pb-20 lg:pb-6">
-          {renderTabContent()}
+          <div className={activeTab === 'markets' || (!isPersistentMarketsOrTrade && activeTabContent === null) ? 'block' : 'hidden'}>
+            <MarketsTab
+              instruments={instruments}
+              onSelectInstrument={handleSelectInstrumentToTrade}
+              onQuickTrade={handleQuickTrade}
+              onToggleFavorite={handleToggleFavorite}
+              isDarkMode={isDarkMode}
+              tickStates={tickStates}
+              oneClickTrading={oneClickTrading}
+              priceAlerts={priceAlerts}
+              onOpenPriceAlert={handleOpenPriceAlertModal}
+              onExecuteMarketOrder={handleExecuteMarketOrder}
+              onNavigateToAi={() => setActiveTab('ai-analysis')}
+            />
+          </div>
+
+          {hasVisitedTradeTab && (
+            <div className={activeTab === 'trade' ? 'block' : 'hidden'}>
+              <TradeTab
+                instruments={instruments}
+                selectedSymbol={selectedSymbol}
+                onSelectSymbol={setSelectedSymbol}
+                candles={candles}
+                timeframe={timeframe}
+                onTimeframeChange={setTimeframe}
+                chartType={chartType}
+                onChartTypeChange={setChartType}
+                account={selectedAccount}
+                positions={positions.filter((p) => belongsToAccount(p, selectedAccount))}
+                pendingOrders={pendingOrders.filter((o) => belongsToAccount(o, selectedAccount))}
+                closedTrades={closedTrades.filter(
+                  (c) => belongsToAccount(c, selectedAccount) && !String(c.id || '').startsWith('cl-bot-')
+                )}
+                onExecuteMarketOrder={handleExecuteMarketOrder}
+                onPlacePendingOrder={handlePlacePendingOrder}
+                onClosePosition={(id) => closePositionById(id, 'MANUAL')}
+                onCloseAllPositions={handleCloseAllPositions}
+                onCloseProfitablePositions={handleCloseProfitablePositions}
+                profitablePositionsCount={profitablePositionsCount}
+                onCancelPendingOrder={handleCancelPendingOrder}
+                onUpdatePositionTpSl={handleUpdatePositionTpSl}
+                isDarkMode={isDarkMode}
+                tickDirection={currentTickDirection}
+                isMobileFrame={isMobileFrame}
+                priceAlerts={priceAlerts}
+                onOpenPriceAlert={handleOpenPriceAlertModal}
+              />
+            </div>
+          )}
+
+          {activeTabContent}
         </main>
 
         {/* Fixed Bottom Navigation - Always pinned to bottom of viewport on Mobile/Tablet devices */}

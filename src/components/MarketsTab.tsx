@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Instrument, MarketCategory, Timeframe, ChartType, PriceAlert } from '../types';
 import {
   Search,
@@ -73,6 +73,25 @@ export const MarketsTab: React.FC<MarketsTabProps> = ({
     instrument: Instrument;
     side: 'BUY' | 'SELL';
   } | null>(null);
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return true;
+    }
+    return window.matchMedia('(min-width: 1024px)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const updateMatch = () => setIsDesktopViewport(mq.matches);
+    updateMatch();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', updateMatch);
+      return () => mq.removeEventListener('change', updateMatch);
+    }
+    mq.addListener(updateMatch);
+    return () => mq.removeListener(updateMatch);
+  }, []);
 
   // Categories management
   const [categoryList, setCategoryList] = useState<
@@ -763,20 +782,22 @@ export const MarketsTab: React.FC<MarketsTabProps> = ({
               </div>
             </div>
 
-            {/* Official TradingView Live Chart Preview */}
+            {/* Official TradingView Live Chart Preview (Desktop only to avoid background mobile iframe loads) */}
             <div className="h-64 w-full rounded-xl overflow-hidden border border-neutral-800/80 mb-3 bg-black/40">
-              <TradingViewWidget
-                symbol={activePreviewInst.symbol}
-                timeframe={previewTimeframe}
-                onTimeframeChange={setPreviewTimeframe}
-                isDarkMode={isDarkMode}
-                bid={activePreviewInst.bid}
-                ask={activePreviewInst.ask}
-                spread={activePreviewInst.spread}
-                decimals={activePreviewInst.decimals}
-                pipMultiplier={activePreviewInst.pipMultiplier}
-                tickDirection={tickStates[activePreviewInst.symbol] || 'NEUTRAL'}
-              />
+              {isDesktopViewport && (
+                <TradingViewWidget
+                  symbol={activePreviewInst.symbol}
+                  timeframe={previewTimeframe}
+                  onTimeframeChange={setPreviewTimeframe}
+                  isDarkMode={isDarkMode}
+                  bid={activePreviewInst.bid}
+                  ask={activePreviewInst.ask}
+                  spread={activePreviewInst.spread}
+                  decimals={activePreviewInst.decimals}
+                  pipMultiplier={activePreviewInst.pipMultiplier}
+                  tickDirection={tickStates[activePreviewInst.symbol] || 'NEUTRAL'}
+                />
+              )}
             </div>
 
             {/* Lot Size Selector */}

@@ -357,7 +357,32 @@ async function sbFetch(pathAndQuery, init = {}) {
   });
 }
 
-async function lookupSupabaseUserRow(cleanEmail) {
+function isTimeoutError(err) {
+  if (!err) return false;
+  const name = String(err.name || '').toLowerCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    name === 'timeouterror' ||
+    name === 'aborterror' ||
+    msg.includes('signal timed out') ||
+    msg.includes('aborted due to timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout')
+  );
+}
+
+function formatServerError(err, fallback = 'Database connection error. Please try again.') {
+  if (isTimeoutError(err)) {
+    return 'The database took too long to respond. Please try again.';
+  }
+  const msg = String(err?.message || '').trim();
+  if (!msg || /fetch failed|network|econnrefused|enotfound|etimedout|socket/i.test(msg)) {
+    return fallback;
+  }
+  return msg;
+}
+
+async function lookupSupabaseUserRow(cleanEmail, timeoutMs = 5500) {
   const email = normalizePlatformEmail(cleanEmail);
   const { aliases } = getAdminEnvConfig();
   const isAdmin = isMasterAdminEmail(email);
@@ -365,17 +390,29 @@ async function lookupSupabaseUserRow(cleanEmail) {
     isAdmin && aliases.size > 1
       ? `or=(${Array.from(aliases).map((e) => `email.ilike.${encodeURIComponent(e)}`).join(',')})`
       : `email=ilike.${encodeURIComponent(email)}`;
-  const res = await sbFetch(`vtm_registered_users?${queryFilter}&select=*&limit=1`, {
-    method: 'GET',
-    signal: AbortSignal.timeout(6000),
-  });
-  if (!res.ok) return { ok: false, status: res.status, row: null };
-  const rows = await res.json().catch(() => []);
-  return {
-    ok: true,
-    status: res.status,
-    row: Array.isArray(rows) && rows.length > 0 ? rows[0] : null,
-  };
+  try {
+    const res = await sbFetch(`vtm_registered_users?${queryFilter}&select=*&limit=1`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { ok: false, status: res.status, row: null, timedOut: false, networkError: false };
+    const rows = await res.json().catch(() => []);
+    return {
+      ok: true,
+      status: res.status,
+      row: Array.isArray(rows) && rows.length > 0 ? rows[0] : null,
+      timedOut: false,
+      networkError: false,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: isTimeoutError(err) ? 504 : 503,
+      row: null,
+      timedOut: isTimeoutError(err),
+      networkError: !isTimeoutError(err),
+    };
+  }
 }
 
 function setQueryParam(searchParams, key, value) {
@@ -442,7 +479,10 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
       }
       return { statusCode: 200, payload: { success: false, message: `Supabase returned HTTP ${res.status}` } };
     } catch (err) {
-      return { statusCode: 200, payload: { success: false, message: err?.message || 'Connection error' } };
+      return {
+        statusCode: 200,
+        payload: { success: false, message: formatServerError(err, 'Unable to reach Supabase endpoint right now.') },
+      };
     }
   }
 
@@ -547,18 +587,22 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
       return { statusCode: 400, payload: { ok: false, error: 'Email and password are required.' } };
     }
     const { uid: adminUid } = getAdminEnvConfig();
+    const startedAt = Date.now();
 
     let sbRow = null;
     let sbLookupOk = false;
     let sbErrorStatus = 0;
-    try {
-      const lookup = await lookupSupabaseUserRow(cleanEmail);
-      sbLookupOk = Boolean(lookup.ok);
-      sbErrorStatus = lookup.status;
-      sbRow = lookup.row;
-    } catch {
-      sbLookupOk = false;
+    let sbTimedOut = false;
+
+    let lookup = await lookupSupabaseUserRow(cleanEmail, 5000);
+    if (!lookup.ok && (lookup.timedOut || lookup.networkError) && cfg.isConfigured) {
+      await new Promise((r) => setTimeout(r, 250));
+      lookup = await lookupSupabaseUserRow(cleanEmail, 4000);
     }
+    sbLookupOk = Boolean(lookup.ok);
+    sbErrorStatus = lookup.status;
+    sbRow = lookup.row;
+    sbTimedOut = Boolean(lookup.timedOut);
 
     const fallbackUser = fallbackDbHelpers?.getUser?.(cleanEmail) || null;
     const fallbackPassword = fallbackDbHelpers?.getPassword?.(cleanEmail) || '';
@@ -582,6 +626,16 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
               ok: false,
               code: 'DATABASE_AUTH_ERROR',
               error: `Database authentication failed (HTTP ${sbErrorStatus}). Verify SUPABASE_SERVICE_ROLE_KEY in your Production environment variables and trigger a fresh deploy.`,
+            },
+          };
+        }
+        if (sbTimedOut) {
+          return {
+            statusCode: 504,
+            payload: {
+              ok: false,
+              code: 'DATABASE_TIMEOUT',
+              error: 'Account verification timed out while connecting to the database. Please try again.',
             },
           };
         }
@@ -616,7 +670,8 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
     const needsHashUpgrade = Boolean(sbRow && verification.needsUpgrade);
 
     if (!passwordValid && cfg.isConfigured && cfg.anonKey) {
-      // Verify against Supabase Auth password grant if password_hash differs
+      // Verify against Supabase Auth password grant within remaining request budget
+      const remainingBudget = Math.max(1500, 9000 - (Date.now() - startedAt));
       try {
         const authRes = await fetch(`${cfg.url}/auth/v1/token?grant_type=password`, {
           method: 'POST',
@@ -625,7 +680,7 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
             apikey: cfg.anonKey,
           },
           body: JSON.stringify({ email: cleanEmail, password }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(Math.min(4000, remainingBudget)),
         });
         if (authRes.ok) {
           passwordValid = true;
@@ -693,10 +748,11 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
     }
     const { uid: adminUid } = getAdminEnvConfig();
     const isAdmin = isMasterAdminEmail(cleanEmail);
+    const regStartedAt = Date.now();
 
     let existingRow = null;
     try {
-      const lookup = await lookupSupabaseUserRow(cleanEmail);
+      const lookup = await lookupSupabaseUserRow(cleanEmail, 4500);
       existingRow = lookup.row;
     } catch {
       // ignore
@@ -721,6 +777,7 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
       : deterministicUuidFromEmail(cleanEmail);
 
     if (!isAdmin && cfg.isConfigured && cfg.anonKey && !existingRow) {
+      const remainingSignupBudget = Math.max(1500, 8500 - (Date.now() - regStartedAt));
       try {
         const signUpRes = await fetch(`${cfg.url}/auth/v1/signup`, {
           method: 'POST',
@@ -741,7 +798,7 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
               role: 'normal',
             },
           }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(Math.min(4000, remainingSignupBudget)),
         });
         if (signUpRes.ok) {
           const signUpJson = await signUpRes.json().catch(() => null);
@@ -1029,7 +1086,10 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
         },
       };
     } catch (err) {
-      return { statusCode: 500, payload: { ok: false, error: err?.message || 'Referral fetch failed' } };
+      return {
+        statusCode: isTimeoutError(err) ? 504 : 500,
+        payload: { ok: false, error: formatServerError(err, 'Referral fetch failed. Please try again.') },
+      };
     }
   }
 
@@ -1188,8 +1248,8 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
       };
     } catch (err) {
       return {
-        statusCode: 502,
-        payload: { ok: false, error: err?.message || 'Supabase gateway error' },
+        statusCode: isTimeoutError(err) ? 504 : 502,
+        payload: { ok: false, error: formatServerError(err, 'Unable to reach Supabase gateway.') },
       };
     }
   }
@@ -1339,8 +1399,250 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
       };
     } catch (err) {
       return {
-        statusCode: 502,
-        payload: { ok: false, error: err?.message || 'Unable to update user role in database.' },
+        statusCode: isTimeoutError(err) ? 504 : 502,
+        payload: { ok: false, error: formatServerError(err, 'Unable to update user role in database.') },
+      };
+    }
+  }
+
+  // 10. Server-side Compacted Admin Cloud States Page (avoids transferring multi-MB trade history JSONB over Netlify)
+  if (action === 'admin_cloud_states_page') {
+    if (!isSessionAdmin) {
+      return {
+        statusCode: 403,
+        payload: { ok: false, error: 'Administrator privileges required.' },
+      };
+    }
+    if (!cfg.isConfigured || !cfg.isServiceRole) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          error: cfg.isConfigured
+            ? 'SUPABASE_SERVICE_ROLE_KEY is required on the server.'
+            : 'Database is not configured on the server.',
+        },
+      };
+    }
+
+    const safeOffset = Math.max(0, Math.min(50000, Math.trunc(Number(body?.offset || 0))));
+    const safeLimit = Math.max(10, Math.min(100, Math.trunc(Number(body?.limit || 50))));
+
+    try {
+      const res = await sbFetch(
+        `vtm_cloud_states?state_key=in.(STATE_TRADES,STATE_BOTS,STATE_REFERRALS)&select=user_email,state_key,data&order=user_email.asc,state_key.asc&limit=${safeLimit}&offset=${safeOffset}`,
+        { method: 'GET', signal: AbortSignal.timeout(8500) }
+      );
+
+      if (res.status === 404) {
+        return {
+          statusCode: 200,
+          payload: { ok: true, missingTable: true, rowCount: 0, hasMore: false, rows: [] },
+        };
+      }
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          statusCode: res.status || 502,
+          payload: {
+            ok: false,
+            error: `vtm_cloud_states query failed (HTTP ${res.status})${errText ? `: ${errText.slice(0, 160)}` : ''}`,
+          },
+        };
+      }
+
+      const rawRows = await res.json().catch(() => null);
+      if (!Array.isArray(rawRows)) {
+        return {
+          statusCode: 502,
+          payload: { ok: false, error: 'Invalid response format from vtm_cloud_states.' },
+        };
+      }
+
+      const compactRows = rawRows
+        .filter((r) => r && r.user_email && r.data && typeof r.data === 'object')
+        .map((r) => {
+          const email = String(r.user_email).trim().toLowerCase();
+          const stateKey = String(r.state_key || '');
+          const data = r.data;
+
+          if (stateKey === 'STATE_TRADES') {
+            return {
+              user_email: email,
+              state_key: stateKey,
+              data: {
+                positions: Array.isArray(data.positions)
+                  ? data.positions.slice(0, 500).map((p) => ({ id: p?.id, ticket: p?.ticket }))
+                  : [],
+                closedTrades: Array.isArray(data.closedTrades)
+                  ? data.closedTrades.slice(0, 5000).map((c) => ({ id: c?.id, ticket: c?.ticket }))
+                  : [],
+              },
+            };
+          }
+
+          if (stateKey === 'STATE_BOTS') {
+            return {
+              user_email: email,
+              state_key: stateKey,
+              data: {
+                botTrades: Array.isArray(data.botTrades)
+                  ? data.botTrades
+                      .filter((t) => t && t.status === 'OPEN')
+                      .slice(0, 500)
+                      .map((t) => ({
+                        id: t.id,
+                        ticket: t.ticket,
+                        status: 'OPEN',
+                        openTime: t.openTime,
+                        botRunId: t.botRunId,
+                        botId: t.botId,
+                        botName: t.botName,
+                      }))
+                  : [],
+                deletedBotIds: Array.isArray(data.deletedBotIds) ? data.deletedBotIds.slice(0, 500) : [],
+                deletedBotMap:
+                  data.deletedBotMap && typeof data.deletedBotMap === 'object' ? data.deletedBotMap : {},
+              },
+            };
+          }
+
+          if (stateKey === 'STATE_REFERRALS') {
+            return {
+              user_email: email,
+              state_key: stateKey,
+              data: {
+                referralCode: data.referralCode,
+                referrals: Array.isArray(data.referrals) ? data.referrals.slice(0, 1000) : [],
+              },
+            };
+          }
+
+          return { user_email: email, state_key: stateKey, data };
+        });
+
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          rowCount: rawRows.length,
+          hasMore: rawRows.length >= safeLimit,
+          rows: compactRows,
+        },
+      };
+    } catch (err) {
+      return {
+        statusCode: isTimeoutError(err) ? 504 : 502,
+        payload: { ok: false, error: formatServerError(err, 'vtm_cloud_states query timed out') },
+      };
+    }
+  }
+
+  // 11. Server-side Compacted Admin Activities Page (strips oversized unused metadata fields)
+  if (action === 'admin_activities_page') {
+    if (!isSessionAdmin) {
+      return {
+        statusCode: 403,
+        payload: { ok: false, error: 'Administrator privileges required.' },
+      };
+    }
+    if (!cfg.isConfigured || !cfg.isServiceRole) {
+      return {
+        statusCode: 503,
+        payload: {
+          ok: false,
+          error: cfg.isConfigured
+            ? 'SUPABASE_SERVICE_ROLE_KEY is required on the server.'
+            : 'Database is not configured on the server.',
+        },
+      };
+    }
+
+    const safeOffset = Math.max(0, Math.min(100000, Math.trunc(Number(body?.offset || 0))));
+    const safeLimit = Math.max(25, Math.min(400, Math.trunc(Number(body?.limit || 250))));
+
+    try {
+      const res = await sbFetch(
+        `user_activities?select=id,user_email,activity_type,description,metadata,created_at&activity_type=in.(SIGNUP,REGISTRATION,DEPOSIT,DEPOSIT_CRYPTO_PENDING,ACCOUNT_CREATED,OPEN_ACCOUNT,ACCOUNT_DELETED,STATE_REFERRALS)&order=created_at.desc,id.desc&limit=${safeLimit}&offset=${safeOffset}`,
+        { method: 'GET', signal: AbortSignal.timeout(8500) }
+      );
+
+      if (res.status === 404) {
+        return {
+          statusCode: 200,
+          payload: { ok: true, missingTable: true, rowCount: 0, hasMore: false, rows: [] },
+        };
+      }
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          statusCode: res.status || 502,
+          payload: {
+            ok: false,
+            error: `user_activities query failed (HTTP ${res.status})${errText ? `: ${errText.slice(0, 160)}` : ''}`,
+          },
+        };
+      }
+
+      const rawRows = await res.json().catch(() => null);
+      if (!Array.isArray(rawRows)) {
+        return {
+          statusCode: 502,
+          payload: { ok: false, error: 'Invalid response format from user_activities.' },
+        };
+      }
+
+      const slimRows = rawRows.map((act) => {
+        const m = act?.metadata && typeof act.metadata === 'object' ? act.metadata : {};
+        const slimMeta = {};
+        if (m.referredByCode) slimMeta.referredByCode = m.referredByCode;
+        if (m.silent !== undefined) slimMeta.silent = m.silent;
+        if (m.accountNumber) slimMeta.accountNumber = m.accountNumber;
+        if (m.type) slimMeta.type = m.type;
+        if (m.tier) slimMeta.tier = m.tier;
+        if (m.balance !== undefined) slimMeta.balance = m.balance;
+        if (m.currency) slimMeta.currency = m.currency;
+        if (m.leverage) slimMeta.leverage = m.leverage;
+        if (m.amountUsd !== undefined) slimMeta.amountUsd = m.amountUsd;
+        if (m.amount !== undefined) slimMeta.amount = m.amount;
+        if (m.status) slimMeta.status = m.status;
+        if (m.targetAccount) slimMeta.targetAccount = m.targetAccount;
+        if (m.method) slimMeta.method = m.method;
+        if (m.id) slimMeta.id = m.id;
+        if (m.reference) slimMeta.reference = m.reference;
+        if (m.payheroReference) slimMeta.payheroReference = m.payheroReference;
+        if (m.checkoutRequestId) slimMeta.checkoutRequestId = m.checkoutRequestId;
+        if (m.checkoutId) slimMeta.checkoutId = m.checkoutId;
+        if (m.externalReference) slimMeta.externalReference = m.externalReference;
+        if (m.mpesaReceiptNumber) slimMeta.mpesaReceiptNumber = m.mpesaReceiptNumber;
+        if (m.details) slimMeta.details = String(m.details).slice(0, 180);
+        if (act?.activity_type === 'STATE_REFERRALS' && m.data) slimMeta.data = m.data;
+
+        return {
+          id: act?.id,
+          user_email: act?.user_email,
+          activity_type: act?.activity_type,
+          description: act?.description ? String(act.description).slice(0, 180) : undefined,
+          metadata: slimMeta,
+          created_at: act?.created_at,
+        };
+      });
+
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          rowCount: rawRows.length,
+          hasMore: rawRows.length >= safeLimit,
+          rows: slimRows,
+        },
+      };
+    } catch (err) {
+      return {
+        statusCode: isTimeoutError(err) ? 504 : 502,
+        payload: { ok: false, error: formatServerError(err, 'user_activities query timed out') },
       };
     }
   }

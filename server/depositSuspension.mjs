@@ -50,9 +50,23 @@ function normalizeKeys(keys) {
   );
 }
 
-function createEmptyState() {
+function getDepositDayKey(ts = Date.now()) {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Nairobi',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(ts));
+  } catch {
+    return new Date(ts + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  }
+}
+
+function createEmptyState(nowMs = Date.now()) {
   return {
     failedAttempts: 0,
+    attemptDateKey: getDepositDayKey(nowMs),
     suspendedAt: null,
     suspendedUntil: null,
     lastFailedAt: null,
@@ -66,8 +80,13 @@ function createEmptyState() {
 
 function normalizeStoredState(raw) {
   if (!raw || typeof raw !== 'object') return createEmptyState();
+  const fallbackTs = Number(raw.lastFailedAt || raw.updatedAt || Date.now());
   return {
     failedAttempts: Math.max(0, Number(raw.failedAttempts) || 0),
+    attemptDateKey:
+      typeof raw.attemptDateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.attemptDateKey)
+        ? raw.attemptDateKey
+        : getDepositDayKey(fallbackTs),
     suspendedAt: raw.suspendedAt ? Number(raw.suspendedAt) : null,
     suspendedUntil: raw.suspendedUntil ? Number(raw.suspendedUntil) : null,
     lastFailedAt: raw.lastFailedAt ? Number(raw.lastFailedAt) : null,
@@ -94,16 +113,19 @@ function normalizeStoredState(raw) {
  * - Under 1h: "You're suspended, try again after X minutes"
  */
 export function formatDepositSuspensionInfo(state, nowMs = Date.now()) {
-  const s = state || createEmptyState();
+  const s = state || createEmptyState(nowMs);
+  const todayKey = getDepositDayKey(nowMs);
   const suspendedUntil = s.suspendedUntil ? Number(s.suspendedUntil) : null;
   const suspendedAt = s.suspendedAt ? Number(s.suspendedAt) : null;
   const isSuspended = Boolean(suspendedUntil && suspendedUntil > nowMs);
-  const failedAttempts = Math.max(0, Number(s.failedAttempts) || 0);
+  const isNewDayWithoutSuspension = !isSuspended && Boolean(s.attemptDateKey && s.attemptDateKey !== todayKey);
+  const failedAttempts = isNewDayWithoutSuspension ? 0 : Math.max(0, Number(s.failedAttempts) || 0);
 
   if (!isSuspended) {
     return {
       suspended: false,
       failedAttempts,
+      attemptDateKey: todayKey,
       maxAttempts: MAX_FAILED_DEPOSIT_ATTEMPTS,
       remainingAttempts: Math.max(0, MAX_FAILED_DEPOSIT_ATTEMPTS - failedAttempts),
       remainingMs: 0,
@@ -138,6 +160,7 @@ export function formatDepositSuspensionInfo(state, nowMs = Date.now()) {
   return {
     suspended: true,
     failedAttempts: Math.max(MAX_FAILED_DEPOSIT_ATTEMPTS, failedAttempts),
+    attemptDateKey: s.attemptDateKey || todayKey,
     maxAttempts: MAX_FAILED_DEPOSIT_ATTEMPTS,
     remainingAttempts: 0,
     remainingMs,
@@ -297,6 +320,7 @@ function mergeStates(memState, remoteState) {
 
 function applyOutcomeToState(state, keys, outcome, eventTimeMs) {
   const nowMs = Date.now();
+  const todayKey = getDepositDayKey(nowMs);
   const cleanKeys = normalizeKeys(keys);
   const ts = Number(eventTimeMs) > 0 ? Number(eventTimeMs) : nowMs;
   const next = normalizeStoredState(state);
@@ -304,8 +328,15 @@ function applyOutcomeToState(state, keys, outcome, eventTimeMs) {
   // If previous suspension already expired cleanly, clear stale failure counts first
   if (next.suspendedUntil && nowMs >= next.suspendedUntil) {
     next.failedAttempts = 0;
+    next.attemptDateKey = todayKey;
     next.suspendedAt = null;
     next.suspendedUntil = null;
+    next.lastResetAt = nowMs;
+  } else if ((!next.suspendedUntil || nowMs >= next.suspendedUntil) && next.attemptDateKey !== todayKey) {
+    // New day resets daily attempt counter to zero
+    next.failedAttempts = 0;
+    next.attemptDateKey = todayKey;
+    next.pendingInitiations = [];
     next.lastResetAt = nowMs;
   }
 
@@ -323,6 +354,7 @@ function applyOutcomeToState(state, keys, outcome, eventTimeMs) {
       }
     }
     next.failedAttempts = 0;
+    next.attemptDateKey = todayKey;
     next.suspendedAt = null;
     next.suspendedUntil = null;
     next.lastCompletedAt = ts;
@@ -350,10 +382,11 @@ function applyOutcomeToState(state, keys, outcome, eventTimeMs) {
       next.processedOutcomes = next.processedOutcomes.slice(0, PROCESSED_OUTCOMES_LIMIT);
     }
 
+    next.attemptDateKey = todayKey;
     next.failedAttempts = (next.failedAttempts || 0) + 1;
     next.lastFailedAt = ts;
 
-    // Trigger 24-hour suspension once 4 failed attempts occur without a successful deposit
+    // Trigger 24-hour suspension once 4 failed attempts occur in the same day
     if (next.failedAttempts >= MAX_FAILED_DEPOSIT_ATTEMPTS) {
       if (!next.suspendedUntil || next.suspendedUntil <= nowMs) {
         next.suspendedAt = ts;
@@ -369,11 +402,13 @@ function applyOutcomeToState(state, keys, outcome, eventTimeMs) {
 
 function reconcileStateLifecycle(state, nowMs = Date.now()) {
   let next = normalizeStoredState(state);
+  const todayKey = getDepositDayKey(nowMs);
   let changed = false;
 
   // 1. Lift suspension automatically once 24 hours have passed
   if (next.suspendedUntil && nowMs >= next.suspendedUntil) {
     next.failedAttempts = 0;
+    next.attemptDateKey = todayKey;
     next.suspendedAt = null;
     next.suspendedUntil = null;
     next.pendingInitiations = [];
@@ -383,7 +418,17 @@ function reconcileStateLifecycle(state, nowMs = Date.now()) {
     return { state: next, changed };
   }
 
-  // 2. Any pending STK attempt older than STALE_PENDING_ATTEMPT_MS (95s) without completion
+  // 2. Daily reset: when a new day starts and user is not actively suspended, reset attempts to 0
+  if ((!next.suspendedUntil || nowMs >= next.suspendedUntil) && next.attemptDateKey !== todayKey) {
+    next.failedAttempts = 0;
+    next.attemptDateKey = todayKey;
+    next.pendingInitiations = [];
+    next.lastResetAt = nowMs;
+    next.updatedAt = nowMs;
+    changed = true;
+  }
+
+  // 3. Any pending STK attempt older than STALE_PENDING_ATTEMPT_MS (95s) without completion
   // counts as an unsuccessful deposit attempt (e.g., user closed tab before polling timed out)
   if (next.pendingInitiations.length > 0) {
     const staleEntries = next.pendingInitiations.filter(

@@ -116,10 +116,21 @@ class SupabaseService {
   private quotaRestrictedUntil = 0;
   private closedTradesLegacyFkBlocked: boolean | null = null;
   private activeSessionPasswordInMemory = '';
+  private lastAdminSyncError: string | null = null;
+  private inFlightAdminFetch: Promise<{
+    users: UserAuthProfile[];
+    financesByEmail: Record<string, UserFinancialState>;
+    openTradesByEmail?: Record<string, AdminUserOpenTradeCounts>;
+    cloudReferralsData?: AdminCloudReferralsSnapshot;
+  } | null> | null = null;
 
   constructor() {
     this.loadConfig();
     this.initServerConfig().catch(() => {});
+  }
+
+  public getLastAdminSyncError(): string | null {
+    return this.lastAdminSyncError;
   }
 
   public setActiveSessionPassword(password?: string | null): void {
@@ -163,9 +174,34 @@ class SupabaseService {
     };
   }
 
+  private isTimeoutOrAbortError(err: any): boolean {
+    if (!err) return false;
+    const name = String(err.name || '').toLowerCase();
+    const msg = String(err.message || '').toLowerCase();
+    return (
+      name === 'timeouterror' ||
+      name === 'aborterror' ||
+      msg.includes('signal timed out') ||
+      msg.includes('operation was aborted') ||
+      msg.includes('aborted due to timeout') ||
+      msg.includes('timed out')
+    );
+  }
+
+  private formatRequestError(err: any, fallback: string): string {
+    if (this.isTimeoutOrAbortError(err)) {
+      return 'The connection timed out while waiting for the server. Please try again.';
+    }
+    const raw = String(err?.message || '').trim();
+    if (!raw || /failed to fetch|fetch failed|networkerror|load failed|network request failed/i.test(raw)) {
+      return fallback;
+    }
+    return raw;
+  }
+
   private async proxyPost(
     payload: Record<string, any>,
-    timeoutMs = 9500,
+    timeoutMs = 12000,
     emitExpiredOn401 = true
   ): Promise<Response> {
     const token = this.getSessionToken();
@@ -294,14 +330,14 @@ class SupabaseService {
 
   public async testConnection(): Promise<{ success: boolean; message: string }> {
     try {
-      const res = await this.proxyPost({ action: 'test_connection' }, 5500, false);
+      const res = await this.proxyPost({ action: 'test_connection' }, 7500, false);
       const data = await res.json().catch(() => null);
       if (data && typeof data.success === 'boolean') {
         return { success: data.success, message: data.message || 'Checked connection.' };
       }
       return { success: res.ok, message: res.ok ? 'Connected to Supabase gateway successfully.' : `HTTP ${res.status}` };
     } catch (err: any) {
-      return { success: false, message: err.message || 'Connection timeout or network error' };
+      return { success: false, message: this.formatRequestError(err, 'Connection timeout or network error.') };
     }
   }
 
@@ -310,7 +346,7 @@ class SupabaseService {
     try {
       const res = await this.proxyPost(
         { action: 'check_email_exists', email: email.trim().toLowerCase() },
-        5500,
+        6500,
         false
       );
       if (res.ok) {
@@ -334,32 +370,49 @@ class SupabaseService {
     code?: string;
     quotaLimited?: boolean;
   }> {
-    try {
-      const res = await this.proxyPost(
-        {
-          action: 'auth_login',
-          email: email.trim().toLowerCase(),
-          password,
-        },
-        8500,
-        false
-      );
-      const data = await res.json().catch(() => ({}));
-      if (data?.ok && data?.sessionToken) {
-        this.setSessionToken(data.sessionToken);
-        if (password) this.setActiveSessionPassword(password);
+    const payload = {
+      action: 'auth_login',
+      email: email.trim().toLowerCase(),
+      password,
+    };
+
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await this.proxyPost(payload, 16000, false);
+        const isTransientGateway = res.status === 502 || res.status === 503 || res.status === 504;
+        const data = await res.json().catch(() => ({}));
+
+        if (isTransientGateway && attempt === 0 && !data?.code?.includes('NOT_CONFIGURED')) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+
+        if (data?.ok && data?.sessionToken) {
+          this.setSessionToken(data.sessionToken);
+          if (password) this.setActiveSessionPassword(password);
+        }
+        return {
+          ok: Boolean(data?.ok && data?.profile),
+          profile: data?.profile,
+          sessionToken: data?.sessionToken,
+          error: data?.error ? this.formatRequestError({ message: data.error }, 'Authentication service unavailable. Please try again.') : undefined,
+          code: data?.code,
+          quotaLimited: Boolean(data?.quotaLimited),
+        };
+      } catch (err: any) {
+        lastErr = err;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
       }
-      return {
-        ok: Boolean(data?.ok && data?.profile),
-        profile: data?.profile,
-        sessionToken: data?.sessionToken,
-        error: data?.error,
-        code: data?.code,
-        quotaLimited: Boolean(data?.quotaLimited),
-      };
-    } catch (err: any) {
-      return { ok: false, error: err?.message || 'Authentication service unavailable' };
     }
+
+    return {
+      ok: false,
+      error: this.formatRequestError(lastErr, 'Authentication service is temporarily unavailable. Please try again.'),
+    };
   }
 
   public async registerWithServer(
@@ -372,31 +425,48 @@ class SupabaseService {
     error?: string;
     code?: string;
   }> {
-    try {
-      const res = await this.proxyPost(
-        {
-          action: 'auth_register',
-          profile,
-          password,
-        },
-        9500,
-        false
-      );
-      const data = await res.json().catch(() => ({}));
-      if (data?.ok && data?.sessionToken) {
-        this.setSessionToken(data.sessionToken);
-        if (password) this.setActiveSessionPassword(password);
+    const payload = {
+      action: 'auth_register',
+      profile,
+      password,
+    };
+
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await this.proxyPost(payload, 18000, false);
+        const isTransientGateway = res.status === 502 || res.status === 503 || res.status === 504;
+        const data = await res.json().catch(() => ({}));
+
+        if (isTransientGateway && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+
+        if (data?.ok && data?.sessionToken) {
+          this.setSessionToken(data.sessionToken);
+          if (password) this.setActiveSessionPassword(password);
+        }
+        return {
+          ok: Boolean(data?.ok && data?.profile),
+          profile: data?.profile,
+          sessionToken: data?.sessionToken,
+          error: data?.error ? this.formatRequestError({ message: data.error }, 'Registration service unavailable. Please try again.') : undefined,
+          code: data?.code,
+        };
+      } catch (err: any) {
+        lastErr = err;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
       }
-      return {
-        ok: Boolean(data?.ok && data?.profile),
-        profile: data?.profile,
-        sessionToken: data?.sessionToken,
-        error: data?.error,
-        code: data?.code,
-      };
-    } catch (err: any) {
-      return { ok: false, error: err?.message || 'Registration service unavailable' };
     }
+
+    return {
+      ok: false,
+      error: this.formatRequestError(lastErr, 'Registration service is temporarily unavailable. Please try again.'),
+    };
   }
 
   private getHeaders() {
@@ -949,34 +1019,42 @@ class SupabaseService {
   private async fetchAllSupabaseRows(
     basePath: string,
     timeoutMs = 12000,
-    pageSize = 1000,
-    maxPages = 10,
-    allowMissingTable = false
-  ): Promise<{ ok: boolean; rows: any[]; status: number }> {
+    pageSize = 250,
+    maxPages = 50,
+    allowMissingTable = false,
+    minPageSize = 25
+  ): Promise<{ ok: boolean; rows: any[]; status: number; error?: string }> {
     const allRows: any[] = [];
     const sep = basePath.includes('?') ? '&' : '?';
+    let offset = 0;
+    let currentPageSize = Math.max(minPageSize, pageSize);
 
     for (let page = 0; page < maxPages; page++) {
-      const offset = page * pageSize;
-      const pagedPath = `${basePath}${sep}limit=${pageSize}&offset=${offset}`;
+      const pagedPath = `${basePath}${sep}limit=${currentPageSize}&offset=${offset}`;
       let res: Response | null = null;
+      let chunk: any = null;
+      let errMsg = '';
 
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           res = await this.proxyRest(pagedPath, { method: 'GET' }, timeoutMs);
           if (this.checkResponseQuota(res)) {
-            return { ok: false, rows: [], status: res.status };
+            return { ok: false, rows: [], status: res.status, error: 'Database quota limit reached (HTTP 429/402)' };
           }
           if (
             res.ok ||
             res.status === 401 ||
             res.status === 403 ||
+            res.status === 400 ||
             (allowMissingTable && res.status === 404)
           ) {
             break;
           }
-        } catch {
+          const bodyErr = await res.clone().json().catch(() => null);
+          if (bodyErr?.error) errMsg = String(bodyErr.error);
+        } catch (err: any) {
           res = null;
+          errMsg = this.formatRequestError(err, 'Request timed out');
         }
       }
 
@@ -984,19 +1062,96 @@ class SupabaseService {
         return { ok: true, rows: [], status: 404 };
       }
 
-      if (!res || !res.ok) {
-        return { ok: false, rows: [], status: res?.status || 0 };
+      // If chunk failed due to large payload / timeout (502/504/500/0), adaptively shrink pageSize and retry
+      if ((!res || (!res.ok && res.status >= 500)) && currentPageSize > minPageSize) {
+        currentPageSize = Math.max(minPageSize, Math.floor(currentPageSize / 2));
+        continue;
       }
 
-      const chunk = await res.json().catch(() => null);
+      if (!res || !res.ok) {
+        if (!errMsg && res) {
+          const bodyErr = await res.json().catch(() => null);
+          if (bodyErr?.error) errMsg = String(bodyErr.error);
+          else if (bodyErr?.message) errMsg = String(bodyErr.message);
+        }
+        return { ok: false, rows: [], status: res?.status || 0, error: errMsg || `HTTP ${res?.status || 'Network Error'}` };
+      }
+
+      chunk = await res.json().catch(() => null);
       if (!Array.isArray(chunk)) {
-        return { ok: false, rows: [], status: res.status };
+        return { ok: false, rows: [], status: res.status, error: 'Unexpected non-array response from database' };
       }
 
       allRows.push(...chunk);
-      if (chunk.length < pageSize) {
+      if (chunk.length < currentPageSize) {
         break;
       }
+      offset += chunk.length;
+    }
+
+    return { ok: true, rows: allRows, status: 200 };
+  }
+
+  private async fetchAllAdminActionPages(
+    action: 'admin_cloud_states_page' | 'admin_activities_page',
+    initialLimit: number,
+    minLimit: number,
+    maxPages = 80
+  ): Promise<{ ok: boolean; rows: any[]; status: number; error?: string }> {
+    const allRows: any[] = [];
+    let offset = 0;
+    let limit = initialLimit;
+
+    for (let page = 0; page < maxPages; page++) {
+      let res: Response | null = null;
+      let errMsg = '';
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          res = await this.proxyPost({ action, offset, limit }, 12000, true);
+          if (this.checkResponseQuota(res)) {
+            return { ok: false, rows: [], status: res.status, error: 'Database quota limit reached' };
+          }
+          if (res.ok || res.status === 401 || res.status === 403 || res.status === 503) {
+            break;
+          }
+          const errJson = await res.clone().json().catch(() => null);
+          if (errJson?.error) errMsg = String(errJson.error);
+        } catch (err: any) {
+          res = null;
+          errMsg = this.formatRequestError(err, 'Request timed out');
+        }
+      }
+
+      if ((!res || (!res.ok && res.status >= 500)) && limit > minLimit) {
+        limit = Math.max(minLimit, Math.floor(limit / 2));
+        continue;
+      }
+
+      if (!res || !res.ok) {
+        if (!errMsg && res) {
+          const errJson = await res.json().catch(() => null);
+          if (errJson?.error) errMsg = String(errJson.error);
+        }
+        return { ok: false, rows: [], status: res?.status || 0, error: errMsg || `HTTP ${res?.status || 'Network Error'}` };
+      }
+
+      const data = await res.json().catch(() => null);
+      if (!data || !data.ok) {
+        return { ok: false, rows: [], status: res.status, error: String(data?.error || 'Invalid server response') };
+      }
+      if (data.missingTable) {
+        return { ok: true, rows: [], status: 404 };
+      }
+
+      const chunk = Array.isArray(data.rows) ? data.rows : [];
+      allRows.push(...chunk);
+
+      const rawCount = Number(data.rowCount ?? chunk.length);
+      if (!data.hasMore || rawCount < limit) {
+        break;
+      }
+      offset += rawCount;
     }
 
     return { ok: true, rows: allRows, status: 200 };
@@ -1008,63 +1163,113 @@ class SupabaseService {
     openTradesByEmail?: Record<string, AdminUserOpenTradeCounts>;
     cloudReferralsData?: AdminCloudReferralsSnapshot;
   } | null> {
-    if (!this.config || !this.getSessionToken() || this.isQuotaRestricted()) return null;
+    if (!this.config) {
+      this.lastAdminSyncError = 'Database gateway is not configured.';
+      return null;
+    }
+    if (!this.getSessionToken()) {
+      this.lastAdminSyncError = 'Admin session token missing or expired — please sign out and log back in.';
+      return null;
+    }
+    if (this.isQuotaRestricted()) {
+      this.lastAdminSyncError = 'Database temporarily rate-limited. Wait a moment and retry.';
+      return null;
+    }
 
-    try {
-      const [usersFetch, finFetch, actFetch, cloudStatesFetch, referralsFetch] = await Promise.all([
-        this.fetchAllSupabaseRows(
-          `vtm_registered_users?select=uid,email,name,phone_number,country_code,country_name,account_number,role,referred_by_code,created_at&order=created_at.desc,email.asc`,
-          12000,
-          1000,
-          10
-        ),
-        this.fetchAllSupabaseRows(
-          `vtm_user_finances?select=user_email,user_key,user_name,wallet_balance,accounts,transactions,selected_account_id,last_updated&order=last_updated.desc,user_email.asc`,
-          12000,
-          1000,
-          10
-        ),
-        this.fetchAllSupabaseRows(
-          `user_activities?select=id,user_email,activity_type,description,metadata,created_at&activity_type=in.(SIGNUP,REGISTRATION,DEPOSIT,DEPOSIT_CRYPTO_PENDING,ACCOUNT_CREATED,OPEN_ACCOUNT,ACCOUNT_DELETED,STATE_REFERRALS)&order=created_at.desc,id.desc`,
-          12000,
-          1000,
-          20
-        ),
-        this.fetchAllSupabaseRows(
-          `vtm_cloud_states?state_key=in.(STATE_TRADES,STATE_BOTS,STATE_REFERRALS)&select=user_email,state_key,data&order=user_email.asc,state_key.asc`,
-          12000,
-          1000,
-          10
-        ),
-        this.fetchAllSupabaseRows(
-          `vtm_referrals?select=id,referrer_email,referrer_code,referred_email,referred_name,referred_account_number,total_deposited_usd,total_commission_usd,status,created_at&order=created_at.desc,id.desc`,
-          12000,
-          1000,
-          10,
-          true
-        ),
-      ]);
+    if (this.inFlightAdminFetch) {
+      return this.inFlightAdminFetch;
+    }
 
-      // Require ALL authoritative Supabase queries to succeed so partial/timed-out responses
-      // never produce fluctuating deposits, live accounts, marketer referrals, or user counts across devices.
-      if (
-        !usersFetch.ok ||
-        !finFetch.ok ||
-        !actFetch.ok ||
-        !cloudStatesFetch.ok ||
-        !referralsFetch.ok
-      ) {
-        console.warn(
-          `[AdminSync] Incomplete Supabase snapshot (users=${usersFetch.status}, fin=${finFetch.status}, act=${actFetch.status}, cloudStates=${cloudStatesFetch.status}, referrals=${referralsFetch.status}). Keeping previous view.`
-        );
-        return null;
-      }
+    this.inFlightAdminFetch = (async () => {
+      try {
+        this.lastAdminSyncError = null;
 
-      const usersRows = usersFetch.rows;
-      const finRows = finFetch.rows;
-      const actRows = actFetch.rows;
-      const cloudStateRows = cloudStatesFetch.rows;
-      const referralRows = referralsFetch.rows;
+        // Fetch core tables using select=* so missing optional columns never trigger PostgREST HTTP 400.
+        // Fetch finances in adaptive chunks (<=100 rows) & offload trade/activity compaction to the server
+        // so 150 to 1,500+ users never hit Netlify's 6MB response cap or 10s execution timeout.
+        const fetchUsersSafe = async () => {
+          const primary = await this.fetchAllSupabaseRows(
+            `vtm_registered_users?select=*&order=created_at.desc,email.asc`,
+            12000,
+            250,
+            40,
+            false,
+            50
+          );
+          if (!primary.ok && primary.status === 400) {
+            return this.fetchAllSupabaseRows(`vtm_registered_users?select=*`, 12000, 250, 40, false, 50);
+          }
+          return primary;
+        };
+
+        const fetchFinancesSafe = async () => {
+          const primary = await this.fetchAllSupabaseRows(
+            `vtm_user_finances?select=*&order=last_updated.desc,user_email.asc`,
+            12000,
+            100,
+            80,
+            false,
+            20
+          );
+          if (!primary.ok && primary.status === 400) {
+            return this.fetchAllSupabaseRows(`vtm_user_finances?select=*`, 12000, 100, 80, false, 20);
+          }
+          return primary;
+        };
+
+        const fetchReferralsSafe = async () => {
+          const primary = await this.fetchAllSupabaseRows(
+            `vtm_referrals?select=*&order=created_at.desc,id.desc`,
+            12000,
+            250,
+            40,
+            true,
+            50
+          );
+          if (!primary.ok && (primary.status === 400 || primary.status === 404)) {
+            const fallback = await this.fetchAllSupabaseRows(`vtm_referrals?select=*`, 12000, 250, 40, true, 50);
+            if (!fallback.ok && (fallback.status === 400 || fallback.status === 404)) {
+              return { ok: true, rows: [], status: fallback.status };
+            }
+            return fallback;
+          }
+          return primary;
+        };
+
+        const [usersFetch, finFetch, referralsFetch] = await Promise.all([
+          fetchUsersSafe(),
+          fetchFinancesSafe(),
+          fetchReferralsSafe(),
+        ]);
+
+        if (!usersFetch.ok || !finFetch.ok) {
+          const reason = !usersFetch.ok
+            ? `Users table error (${usersFetch.error || `HTTP ${usersFetch.status}`})`
+            : `Finances table error (${finFetch.error || `HTTP ${finFetch.status}`})`;
+          this.lastAdminSyncError = reason;
+          console.warn(`[AdminSync] Core Supabase query failed: ${reason}`);
+          return null;
+        }
+
+        const [actFetch, cloudStatesFetch] = await Promise.all([
+          this.fetchAllAdminActionPages('admin_activities_page', 250, 50, 80),
+          this.fetchAllAdminActionPages('admin_cloud_states_page', 50, 15, 120),
+        ]);
+
+        if (!actFetch.ok || !cloudStatesFetch.ok) {
+          const reason = !actFetch.ok
+            ? `Activities sync error (${actFetch.error || `HTTP ${actFetch.status}`})`
+            : `Cloud states sync error (${cloudStatesFetch.error || `HTTP ${cloudStatesFetch.status}`})`;
+          this.lastAdminSyncError = reason;
+          console.warn(`[AdminSync] Supplemental Supabase query failed: ${reason}`);
+          return null;
+        }
+
+        const usersRows = usersFetch.rows;
+        const finRows = finFetch.rows;
+        const actRows = actFetch.rows;
+        const cloudStateRows = cloudStatesFetch.rows;
+        const referralRows = referralsFetch.rows;
 
       const registeredEmailsSet = new Set<string>();
       const emailByUid: Record<string, string> = {};
@@ -1735,10 +1940,18 @@ class SupabaseService {
           referredByEmail,
         },
       };
-    } catch (e) {
+    } catch (e: any) {
+      if (!this.lastAdminSyncError) {
+        this.lastAdminSyncError = e?.message || 'Unexpected error while loading cloud users';
+      }
       console.warn('Failed to fetch all platform users and finances from Supabase', e);
       return null;
+    } finally {
+      this.inFlightAdminFetch = null;
     }
+    })();
+
+    return this.inFlightAdminFetch;
   }
 
   public async bulkImportUsers(users: any[]): Promise<{ ok: boolean; count: number; totalUsers: number }> {

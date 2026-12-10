@@ -18,6 +18,92 @@ declare global {
   }
 }
 
+const TV_SCRIPT_ID = 'tradingview-tv-js-script';
+const TV_SCRIPT_SRC = 'https://s3.tradingview.com/tv.js';
+let tvScriptPromise: Promise<void> | null = null;
+
+function loadTradingViewScript(): Promise<void> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Window is not available'));
+  }
+  if (window.TradingView?.widget) {
+    return Promise.resolve();
+  }
+  if (tvScriptPromise) {
+    return tvScriptPromise;
+  }
+
+  tvScriptPromise = new Promise<void>((resolve, reject) => {
+    let script = document.getElementById(TV_SCRIPT_ID) as HTMLScriptElement | null;
+
+    if (script && script.dataset.tvError === '1') {
+      script.remove();
+      script = null;
+    }
+
+    if (!script) {
+      script = document.createElement('script');
+      script.id = TV_SCRIPT_ID;
+      script.src = TV_SCRIPT_SRC;
+      script.async = true;
+      document.head.appendChild(script);
+    }
+
+    if (window.TradingView?.widget) {
+      resolve();
+      return;
+    }
+
+    let settled = false;
+    const cleanup = () => {
+      script?.removeEventListener('load', onLoad);
+      script?.removeEventListener('error', onError);
+      window.clearTimeout(timeoutId);
+    };
+
+    const onLoad = () => {
+      if (settled) return;
+      settled = true;
+      if (script) script.dataset.tvLoaded = '1';
+      cleanup();
+      if (window.TradingView?.widget) {
+        resolve();
+      } else {
+        tvScriptPromise = null;
+        reject(new Error('TradingView widget constructor unavailable'));
+      }
+    };
+
+    const onError = () => {
+      if (settled) return;
+      settled = true;
+      if (script) script.dataset.tvError = '1';
+      cleanup();
+      tvScriptPromise = null;
+      reject(new Error('Failed to load TradingView script'));
+    };
+
+    const timeoutId = window.setTimeout(() => {
+      if (settled) return;
+      if (window.TradingView?.widget) {
+        onLoad();
+      } else {
+        onError();
+      }
+    }, 9000);
+
+    script.addEventListener('load', onLoad);
+    script.addEventListener('error', onError);
+
+    // Handle edge case where index.html async script finished right before listener attachment
+    if (script.dataset.tvLoaded === '1' && window.TradingView?.widget) {
+      onLoad();
+    }
+  });
+
+  return tvScriptPromise;
+}
+
 interface TradingViewWidgetProps {
   symbol: string;
   timeframe: Timeframe;
@@ -51,6 +137,7 @@ export const TradingViewWidget: React.FC<TradingViewWidgetProps> = ({
 }) => {
   const [iframeKey, setIframeKey] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [internalIsFullscreen, setInternalIsFullscreen] = useState(false);
   const effectiveFullscreen = isFullscreen || internalIsFullscreen;
@@ -180,24 +267,107 @@ export const TradingViewWidget: React.FC<TradingViewWidgetProps> = ({
     return TradingViewPriceService.getTVSymbolForEmbed(symbol);
   }, [symbol]);
 
-  // Initialize official TradingView Advanced Chart Widget using s3.tradingview.com/tv.js SDK
+  const initializedSignatureRef = useRef<string | null>(null);
+  const widgetInstanceCounterRef = useRef(0);
+
+  // Initialize official TradingView Advanced Chart Widget with visibility deferral & real iframe load tracking
   useEffect(() => {
-    let isMounted = true;
-    setIsLoading(true);
+    const containerEl = tvWidgetContainerRef.current;
+    if (!containerEl) return;
 
-    const scriptId = 'tradingview-tv-js-script';
-    let script = document.getElementById(scriptId) as HTMLScriptElement | null;
+    let isDisposed = false;
+    let mutationObserver: MutationObserver | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+    let fallbackTimer: number | null = null;
+    let attachedIframe: HTMLIFrameElement | null = null;
 
-    const initWidget = () => {
-      if (!isMounted || !tvWidgetContainerRef.current || !window.TradingView) return;
+    const currentSignature = `${tvSymbol}|${tvInterval}|${isDarkMode ? 'dark' : 'light'}|${showDrawingToolbar ? '1' : '0'}|${iframeKey}`;
 
-      tvWidgetContainerRef.current.replaceChildren();
+    const clearFrameWatchers = () => {
+      if (mutationObserver) {
+        mutationObserver.disconnect();
+        mutationObserver = null;
+      }
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (attachedIframe) {
+        attachedIframe.removeEventListener('load', handleIframeLoaded);
+        attachedIframe = null;
+      }
+    };
+
+    function handleIframeLoaded() {
+      if (isDisposed) return;
+      clearFrameWatchers();
+      setIsLoading(false);
+    }
+
+    const mountChartWidget = async () => {
+      if (isDisposed || !tvWidgetContainerRef.current) return;
+      if (initializedSignatureRef.current === currentSignature) {
+        setIsLoading(false);
+        return;
+      }
+
+      setLoadError(false);
+      setIsLoading(true);
+
+      try {
+        await loadTradingViewScript();
+      } catch {
+        if (!isDisposed) {
+          setIsLoading(false);
+          setLoadError(true);
+        }
+        return;
+      }
+
+      const targetContainer = tvWidgetContainerRef.current;
+      if (isDisposed || !targetContainer || !window.TradingView?.widget) return;
+
+      // Skip mounting while hidden via display:none; ResizeObserver will trigger mount as soon as visible
+      if (targetContainer.clientWidth === 0 || targetContainer.clientHeight === 0) {
+        return;
+      }
+
+      initializedSignatureRef.current = currentSignature;
+      clearFrameWatchers();
+      targetContainer.replaceChildren();
+
+      widgetInstanceCounterRef.current += 1;
       const chartDiv = document.createElement('div');
-      const uniqueId = `tv_chart_${symbol.replace(/[^A-Za-z0-9]/g, '')}_${Math.random().toString(36).substring(2, 7)}`;
+      const uniqueId = `tv_chart_${tvSymbol.replace(/[^A-Za-z0-9]/g, '')}_${widgetInstanceCounterRef.current}`;
       chartDiv.id = uniqueId;
       chartDiv.style.width = '100%';
       chartDiv.style.height = '100%';
-      tvWidgetContainerRef.current.appendChild(chartDiv);
+      targetContainer.appendChild(chartDiv);
+
+      const watchIframe = (iframeEl: HTMLIFrameElement) => {
+        if (attachedIframe === iframeEl) return;
+        if (attachedIframe) {
+          attachedIframe.removeEventListener('load', handleIframeLoaded);
+        }
+        attachedIframe = iframeEl;
+        iframeEl.addEventListener('load', handleIframeLoaded);
+      };
+
+      mutationObserver = new MutationObserver(() => {
+        const iframeEl = targetContainer.querySelector('iframe');
+        if (iframeEl) {
+          watchIframe(iframeEl);
+        }
+      });
+      mutationObserver.observe(targetContainer, { childList: true, subtree: true });
+
+      // Safety fallback so slow third-party iframe load events never block chart interaction
+      fallbackTimer = window.setTimeout(() => {
+        if (!isDisposed) {
+          clearFrameWatchers();
+          setIsLoading(false);
+        }
+      }, 2200);
 
       try {
         new window.TradingView.widget({
@@ -209,45 +379,86 @@ export const TradingViewWidget: React.FC<TradingViewWidgetProps> = ({
           style: '1', // Candlesticks
           locale: 'en',
           toolbar_bg: isDarkMode ? '#181B20' : '#F8FAFC',
+          loading_screen: {
+            backgroundColor: isDarkMode ? '#121418' : '#FFFFFF',
+            foregroundColor: '#E51937',
+          },
           enable_publishing: false,
           hide_side_toolbar: !showDrawingToolbar, // false = SHOW left drawing toolbar; true = HIDE
           allow_symbol_change: false,
           container_id: uniqueId,
-          withdateranges: true,
+          withdateranges: false,
+          details: false,
+          hotlist: false,
+          calendar: false,
+          show_popup_button: false,
           hide_legend: false,
           save_image: false,
+          disabled_features: [
+            'header_symbol_search',
+            'header_compare',
+            'header_saveload',
+            'popup_hints',
+          ],
         });
+
+        const immediateIframe = targetContainer.querySelector('iframe');
+        if (immediateIframe) {
+          watchIframe(immediateIframe);
+        }
       } catch (err) {
         console.warn('Failed to initialize TradingView tv.js widget:', err);
+        clearFrameWatchers();
+        if (!isDisposed) {
+          setIsLoading(false);
+          setLoadError(true);
+        }
       }
-
-      setTimeout(() => {
-        if (isMounted) setIsLoading(false);
-      }, 500);
     };
 
-    if (!script) {
-      script = document.createElement('script');
-      script.id = scriptId;
-      script.src = 'https://s3.tradingview.com/tv.js';
-      script.async = true;
-      script.onload = () => {
-        if (isMounted) initWidget();
-      };
-      document.head.appendChild(script);
-    } else if (window.TradingView) {
-      initWidget();
-    } else {
-      script.addEventListener('load', initWidget);
+    if (containerEl.clientWidth > 0 && containerEl.clientHeight > 0) {
+      void mountChartWidget();
+    }
+
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver((entries) => {
+        if (isDisposed) return;
+        const entry = entries[0];
+        const width = entry?.contentRect?.width ?? containerEl.clientWidth;
+        const height = entry?.contentRect?.height ?? containerEl.clientHeight;
+        if (width > 0 && height > 0) {
+          if (initializedSignatureRef.current !== currentSignature) {
+            void mountChartWidget();
+          } else {
+            window.dispatchEvent(new Event('resize'));
+          }
+        }
+      });
+      resizeObserver.observe(containerEl);
     }
 
     return () => {
-      isMounted = false;
+      isDisposed = true;
+      clearFrameWatchers();
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
     };
-  }, [tvSymbol, tvInterval, isDarkMode, showDrawingToolbar, iframeKey, symbol]);
+  }, [tvSymbol, tvInterval, isDarkMode, showDrawingToolbar, iframeKey]);
+
+  // Dispose active iframe DOM nodes strictly on full component unmount
+  useEffect(() => {
+    return () => {
+      initializedSignatureRef.current = null;
+      tvWidgetContainerRef.current?.replaceChildren();
+    };
+  }, []);
 
   const handleRefresh = useCallback(() => {
+    initializedSignatureRef.current = null;
     setIsRefreshing(true);
+    setLoadError(false);
     setIsLoading(true);
     setIframeKey((prev) => prev + 1);
     setTimeout(() => {
@@ -413,7 +624,7 @@ export const TradingViewWidget: React.FC<TradingViewWidgetProps> = ({
       </div>
 
       {/* Loading Overlay */}
-      {isLoading && (
+      {isLoading && !loadError && (
         <div
           className={`absolute inset-0 top-9 flex flex-col items-center justify-center z-10 pointer-events-none ${
             isDarkMode ? 'bg-[#121418]' : 'bg-white'
@@ -423,6 +634,24 @@ export const TradingViewWidget: React.FC<TradingViewWidgetProps> = ({
           <span className="text-xs text-neutral-400 font-mono">
             Loading Real-Time Market Chart...
           </span>
+        </div>
+      )}
+
+      {/* Retry Overlay if Network/Script Fails */}
+      {loadError && (
+        <div
+          className={`absolute inset-0 top-9 flex flex-col items-center justify-center z-20 px-4 text-center ${
+            isDarkMode ? 'bg-[#121418]/95 text-neutral-300' : 'bg-white/95 text-slate-700'
+          }`}
+        >
+          <p className="text-xs mb-3">Chart feed took too long to respond.</p>
+          <button
+            type="button"
+            onClick={handleRefresh}
+            className="px-3 py-1.5 rounded-lg bg-[#E51937] hover:bg-[#c9142f] text-white text-xs font-bold cursor-pointer transition-colors"
+          >
+            Reload Chart
+          </button>
         </div>
       )}
 

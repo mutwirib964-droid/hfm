@@ -926,7 +926,17 @@ export function assignUserRole(email: string, newRole: 'normal' | 'marketer' | '
         createdAt: Date.now(),
       };
     }
-    localStorage.setItem(USER_REGISTRY_KEY, JSON.stringify(registry));
+    if (inMemoryAdminRegistry && inMemoryAdminRegistry[cleanEmail]) {
+      inMemoryAdminRegistry[cleanEmail] = {
+        ...inMemoryAdminRegistry[cleanEmail],
+        role: effectiveRole,
+      };
+    }
+    try {
+      localStorage.setItem(USER_REGISTRY_KEY, JSON.stringify(registry));
+    } catch {
+      // ignore quota
+    }
 
     // Also update currently active user if same
     const activeRaw = localStorage.getItem('vtm_auth_user');
@@ -1029,7 +1039,14 @@ export function registerNewUser(
       createdAt: profile.createdAt || existing?.createdAt || Date.now(),
     };
     registry[cleanEmail] = completeProfile;
-    localStorage.setItem(USER_REGISTRY_KEY, JSON.stringify(registry));
+    if (inMemoryAdminRegistry) {
+      inMemoryAdminRegistry[cleanEmail] = completeProfile;
+    }
+    try {
+      localStorage.setItem(USER_REGISTRY_KEY, JSON.stringify(registry));
+    } catch {
+      // ignore quota
+    }
 
     return { success: true, user: completeProfile };
   } catch (e) {
@@ -1043,6 +1060,11 @@ export function registerNewUser(
  */
 const ADMIN_OPEN_TRADES_CACHE_KEY = 'vtm_admin_open_trades_map';
 const ADMIN_CLOUD_REFERRALS_CACHE_KEY = 'vtm_admin_cloud_referrals_map';
+
+let inMemoryAdminRegistry: Record<string, UserAuthProfile> | null = null;
+const inMemoryAdminFinancesByEmail = new Map<string, UserFinancialState>();
+let inMemoryAdminOpenTradesMap: Record<string, AdminUserOpenTradeCounts> | null = null;
+let inMemoryAdminCloudReferralsSnapshot: AdminCloudReferralsSnapshot | null = null;
 
 export interface AdminUserOpenTradeCounts {
   manual: number;
@@ -1143,16 +1165,27 @@ export function extractOpenTradeCountsFromCloudPayloads(
 export function saveAdminOpenTradesMap(
   map: Record<string, AdminUserOpenTradeCounts>
 ): void {
+  inMemoryAdminOpenTradesMap = map || {};
   try {
     localStorage.setItem(ADMIN_OPEN_TRADES_CACHE_KEY, JSON.stringify(map || {}));
   } catch {
-    // ignore
+    // ignore quota
   }
 }
 
 export function getAdminOpenTradesForUser(email?: string | null): AdminUserOpenTradeCounts {
   if (!email) return { manual: 0, bot: 0, total: 0 };
   const cleanEmail = email.trim().toLowerCase();
+
+  if (inMemoryAdminOpenTradesMap) {
+    const entry = inMemoryAdminOpenTradesMap[cleanEmail];
+    if (entry) {
+      const manual = Math.max(0, Number(entry.manual || 0));
+      const bot = Math.max(0, Number(entry.bot || 0));
+      return { manual, bot, total: manual + bot };
+    }
+    return { manual: 0, bot: 0, total: 0 };
+  }
 
   try {
     const rawCache = localStorage.getItem(ADMIN_OPEN_TRADES_CACHE_KEY);
@@ -1193,14 +1226,22 @@ export function getAdminOpenTradesForUser(email?: string | null): AdminUserOpenT
 export function saveAdminCloudReferralsSnapshot(
   snapshot: AdminCloudReferralsSnapshot
 ): void {
+  inMemoryAdminCloudReferralsSnapshot = snapshot || {
+    referralsByMarketer: {},
+    codesByMarketer: {},
+    referredByEmail: {},
+  };
   try {
     localStorage.setItem(ADMIN_CLOUD_REFERRALS_CACHE_KEY, JSON.stringify(snapshot || {}));
   } catch {
-    // ignore
+    // ignore quota
   }
 }
 
 export function getAdminCloudReferralsSnapshot(): AdminCloudReferralsSnapshot | null {
+  if (inMemoryAdminCloudReferralsSnapshot) {
+    return inMemoryAdminCloudReferralsSnapshot;
+  }
   try {
     const raw = localStorage.getItem(ADMIN_CLOUD_REFERRALS_CACHE_KEY);
     if (!raw) return null;
@@ -1225,8 +1266,9 @@ export function replaceLocalRegistryWithSupabase(
   cloudReferralsData?: AdminCloudReferralsSnapshot
 ): void {
   try {
-    const existingRegistry = ensureDefaultPlatformRegistry();
+    const existingRegistry = inMemoryAdminRegistry || ensureDefaultPlatformRegistry();
     const newRegistry: Record<string, UserAuthProfile> = {};
+    const authoritativeStatesByEmail: Record<string, UserFinancialState> = {};
 
     cloudUsers.forEach((u) => {
       if (!u || !u.email) return;
@@ -1261,7 +1303,7 @@ export function replaceLocalRegistryWithSupabase(
       const fin = financesByEmail[cleanEmail] || financesByEmail[u.email.toLowerCase()];
       if (fin) {
         const cleanTxs = sanitizeRealTransactions(fin.transactions);
-        const authoritativeState: UserFinancialState = {
+        authoritativeStatesByEmail[cleanEmail] = {
           ...fin,
           walletBalance: reconcileWalletBalanceWithTransactions(
             Number(fin.walletBalance || 0),
@@ -1272,30 +1314,58 @@ export function replaceLocalRegistryWithSupabase(
           transactions: cleanTxs,
           lastUpdated: fin.lastUpdated || Date.now(),
         };
-        localStorage.setItem(STORAGE_PREFIX + cleanEmail, JSON.stringify(authoritativeState));
-      } else {
-        // User has no financial record in Supabase — clear any stale local test finances on this device
-        localStorage.removeItem(STORAGE_PREFIX + cleanEmail);
       }
     });
 
-    // Clear stale local-only user financial records that don't exist in Supabase
-    Object.keys(existingRegistry).forEach((oldEmail) => {
-      const cleanOld = oldEmail.trim().toLowerCase();
-      if (!newRegistry[cleanOld]) {
-        localStorage.removeItem(STORAGE_PREFIX + cleanOld);
-      }
+    // Always commit full dataset into memory first (never constrained by 5MB browser localStorage quota)
+    inMemoryAdminRegistry = newRegistry;
+    inMemoryAdminFinancesByEmail.clear();
+    Object.entries(authoritativeStatesByEmail).forEach(([em, state]) => {
+      inMemoryAdminFinancesByEmail.set(em, state);
     });
-
-    localStorage.setItem(USER_REGISTRY_KEY, JSON.stringify(newRegistry));
-    localStorage.setItem('vtm_cloud_registry_synced', '1');
-    localStorage.removeItem('vtm_registered_users_registry');
 
     if (openTradesByEmail && typeof openTradesByEmail === 'object') {
       saveAdminOpenTradesMap(openTradesByEmail);
     }
     if (cloudReferralsData && typeof cloudReferralsData === 'object') {
       saveAdminCloudReferralsSnapshot(cloudReferralsData);
+    }
+
+    // Best-effort localStorage persistence with per-key quota isolation so large user counts (150-1500+)
+    // never abort registry persistence partway through.
+    try {
+      localStorage.setItem(USER_REGISTRY_KEY, JSON.stringify(newRegistry));
+      localStorage.setItem('vtm_cloud_registry_synced', '1');
+      localStorage.removeItem('vtm_registered_users_registry');
+    } catch {
+      // ignore localStorage quota for oversized registries; memory holds authoritative state
+    }
+
+    // Clear stale local-only user financial records that don't exist in Supabase
+    Object.keys(existingRegistry).forEach((oldEmail) => {
+      const cleanOld = oldEmail.trim().toLowerCase();
+      if (!newRegistry[cleanOld]) {
+        try {
+          localStorage.removeItem(STORAGE_PREFIX + cleanOld);
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    let storageQuotaReached = false;
+    for (const [cleanEmail, profile] of Object.entries(newRegistry)) {
+      if (storageQuotaReached) break;
+      const state = authoritativeStatesByEmail[cleanEmail];
+      try {
+        if (state) {
+          localStorage.setItem(STORAGE_PREFIX + profile.email, JSON.stringify(state));
+        } else {
+          localStorage.removeItem(STORAGE_PREFIX + profile.email);
+        }
+      } catch {
+        storageQuotaReached = true;
+      }
     }
   } catch (e) {
     console.warn('Failed to merge local registry with Supabase users:', e);
@@ -1410,7 +1480,7 @@ export function bulkImportUsersLocally(rawUsersList: any[]): number {
  * Get all registered user profiles (for Admin / Account Management)
  */
 export function getAllRegisteredUsers(): UserAuthProfile[] {
-  const registry = ensureDefaultPlatformRegistry();
+  const registry = inMemoryAdminRegistry || ensureDefaultPlatformRegistry();
 
   try {
     const usersList: UserAuthProfile[] = [];
@@ -2116,6 +2186,22 @@ export function getOrCreateUserProfile(profile: UserAuthProfile): UserAuthProfil
  */
 export function loadUserFinancials(user?: UserAuthProfile | null): UserFinancialState | null {
   const key = getUserStorageKey(user);
+  const inMem = inMemoryAdminFinancesByEmail.get(key);
+  if (inMem && typeof inMem.walletBalance === 'number' && Array.isArray(inMem.accounts)) {
+    const cleanTxs = sanitizeRealTransactions(inMem.transactions);
+    const healedAccs = healUnrefundedFailedWithdrawals(inMem.accounts, cleanTxs).accounts;
+    const reconciledWallet = reconcileWalletBalanceWithTransactions(
+      inMem.walletBalance,
+      cleanTxs,
+      healedAccs
+    );
+    return {
+      ...inMem,
+      walletBalance: reconciledWallet,
+      accounts: healedAccs,
+      transactions: cleanTxs,
+    };
+  }
   try {
     const raw = localStorage.getItem(STORAGE_PREFIX + key);
     if (raw) {
@@ -2269,11 +2355,22 @@ export function saveUserFinancials(
       lastUpdated: syncToCloud ? Math.max(Date.now(), Number(state.lastUpdated || 0)) : (state.lastUpdated || existingLocal?.lastUpdated || 0),
     };
 
-    localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(payload));
-    localStorage.setItem(
-      ACTIVE_FINANCES_KEY,
-      JSON.stringify({ ...payload, _key: key })
-    );
+    if (inMemoryAdminRegistry) {
+      inMemoryAdminFinancesByEmail.set(key, payload);
+    }
+    try {
+      localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(payload));
+    } catch {
+      // ignore quota when bulk admin cache fills storage
+    }
+    try {
+      localStorage.setItem(
+        ACTIVE_FINANCES_KEY,
+        JSON.stringify({ ...payload, _key: key })
+      );
+    } catch {
+      // ignore quota
+    }
 
     if (syncToCloud) {
       // Sync to Supabase in background
