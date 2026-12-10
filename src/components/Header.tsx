@@ -334,12 +334,12 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       {/* Right Controls: Deposit, Light/Dark Theme, View Mode & Notifications */}
-      <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 whitespace-nowrap z-10">
+      <div className="flex items-center gap-2 sm:gap-3 lg:gap-4 shrink-0 whitespace-nowrap z-10">
         {/* Quick Deposit Pill Button - The Single Deposit Button in Header (matching user design) */}
         <button
           id="header-deposit-btn"
           onClick={onOpenDeposit}
-          className="flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 bg-[#22C55E] hover:bg-[#16A34A] active:scale-95 text-white font-bold text-xs rounded-full transition-all shadow-xs shrink-0 cursor-pointer"
+          className="flex items-center gap-1.5 px-3 sm:px-4 py-1.5 bg-[#22C55E] hover:bg-[#16A34A] active:scale-95 text-white font-bold text-xs rounded-full transition-all shadow-sm shrink-0 cursor-pointer"
           title="Deposit Funds"
         >
           <PlusCircle className="w-3.5 h-3.5 stroke-[2.5]" />
@@ -479,59 +479,43 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Notifications Drawer - Mobile Responsive */}
           {showNotificationDrawer && (
             <div
-              className={`fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-13 sm:top-full sm:mt-2 sm:w-88 border rounded-xl shadow-2xl p-3 z-50 text-xs ${
-                isDarkMode ? 'bg-[#1A1D24] border-neutral-700 text-white' : 'bg-white border-slate-300 text-slate-900'
+              className={`fixed sm:absolute left-3 right-3 sm:left-auto sm:right-0 top-13 sm:top-full sm:mt-2 sm:w-96 border rounded-2xl shadow-2xl p-4 z-50 text-xs ${
+                isDarkMode ? 'bg-[#1A1D24] border-neutral-700/80 text-white' : 'bg-white border-slate-300 text-slate-900'
               }`}
             >
-              <div className="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-neutral-700/50">
-                <span className="font-bold flex items-center gap-1.5 text-slate-900 dark:text-white">
-                  <Bell className="w-3.5 h-3.5 text-[#E51937]" />
-                  <span>Notifications</span>
+              <div className="flex items-center justify-between pb-3 border-b border-neutral-200 dark:border-neutral-700/50">
+                <span className="font-extrabold tracking-wide uppercase flex items-center gap-2 text-slate-900 dark:text-white text-xs">
+                  <div className="p-1 rounded-lg bg-[#E51937]/15 text-[#E51937]">
+                    <Bell className="w-4 h-4" />
+                  </div>
+                  <span>NOTIFICATIONS</span>
                   {unreadCount > 0 && (
-                    <span className="px-1.5 py-0.5 rounded-full bg-[#E51937]/15 text-[#E51937] text-[10px] font-extrabold inline-flex items-center">
-                      {unreadCount > 200 ? (
-                        <span>
-                          200<sup className="text-[8px] -top-0.5 ml-px font-black leading-none">+</sup> unread
-                        </span>
-                      ) : (
-                        `${unreadCount} unread`
-                      )}
+                    <span className="px-2 py-0.5 rounded-full bg-[#E51937] text-white text-[10px] font-bold">
+                      {unreadCount} unread
                     </span>
                   )}
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2.5">
                   {unreadCount > 0 && (
                     <button
                       onClick={() => onMarkNotificationsRead()}
-                      className="text-[11px] text-emerald-500 hover:underline font-bold cursor-pointer"
+                      className="text-[11px] text-emerald-600 dark:text-emerald-400 hover:underline font-bold cursor-pointer"
                     >
                       Mark all read
                     </button>
                   )}
-                  {onOpenPriceAlerts && (
-                    <button
-                      onClick={() => {
-                        setShowNotificationDrawer(false);
-                        onOpenPriceAlerts();
-                      }}
-                      className="text-[11px] text-amber-500 hover:underline font-bold flex items-center gap-1 cursor-pointer"
-                    >
-                      <BellRing className="w-3 h-3" />
-                      <span>Alerts</span>
-                    </button>
-                  )}
                   <button
                     onClick={() => setShowNotificationDrawer(false)}
-                    className="text-slate-400 hover:text-slate-900 dark:text-neutral-500 dark:text-neutral-400 dark:hover:text-white cursor-pointer p-1"
+                    className="text-neutral-400 hover:text-slate-900 dark:hover:text-white cursor-pointer p-1 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800"
                   >
                     <X className="w-4 h-4" />
                   </button>
                 </div>
               </div>
 
-              <div className="space-y-2 mt-2 max-h-72 overflow-y-auto">
+              <div className="space-y-2.5 mt-3 max-h-80 overflow-y-auto pr-1">
                 {notifications.length === 0 ? (
-                  <div className="py-6 text-center text-neutral-500 text-xs">
+                  <div className="py-8 text-center text-neutral-400 text-xs font-medium">
                     No notifications yet
                   </div>
                 ) : (
@@ -539,49 +523,55 @@ export const Header: React.FC<HeaderProps> = ({
                     <div
                       key={n.id}
                       onClick={() => onToggleNotificationRead && onToggleNotificationRead(n.id)}
-                      className={`w-full p-3 border rounded-xl text-left transition-all cursor-pointer ${
+                      className={`w-full p-3.5 border rounded-xl text-left transition-all cursor-pointer ${
                         !n.read
                           ? isDarkMode
-                            ? 'bg-[#E51937]/20 border-[#E51937]/60 shadow-sm border-l-4 border-l-[#E51937]'
-                            : 'bg-red-50 border-red-300 shadow-sm border-l-4 border-l-[#E51937]'
+                            ? 'bg-[#161922] border-neutral-700 shadow-sm border-l-4 border-l-[#E51937]'
+                            : 'bg-slate-50 border-slate-300 shadow-sm border-l-4 border-l-[#E51937]'
                           : isDarkMode
-                          ? 'bg-neutral-900/90 border-neutral-800'
-                          : 'bg-white border-slate-200 shadow-2xs'
+                          ? 'bg-neutral-900/60 border-neutral-800/80 hover:bg-neutral-900'
+                          : 'bg-white border-slate-200 hover:bg-slate-50'
                       }`}
                     >
-                      <div className="flex items-start justify-between gap-3 w-full">
-                        <div className="flex items-start gap-2 flex-1">
-                          {!n.read && (
-                            <span className="w-2 h-2 rounded-full bg-[#E51937] shrink-0 mt-1.5" />
-                          )}
-                          <p className={`text-xs leading-relaxed ${!n.read ? 'font-black' : 'font-medium opacity-90'}`}>
-                            {n.title}
-                          </p>
+                      <div className="flex items-start gap-3">
+                        <div className={`p-2 rounded-xl shrink-0 mt-0.5 ${
+                          !n.read
+                            ? 'bg-[#E51937]/15 text-[#E51937]'
+                            : isDarkMode ? 'bg-neutral-800 text-neutral-400' : 'bg-slate-100 text-slate-600'
+                        }`}>
+                          <Bell className="w-3.5 h-3.5" />
                         </div>
-                        {onToggleNotificationRead && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleNotificationRead(n.id);
-                            }}
-                            className={`text-[10px] font-bold shrink-0 px-2 py-1 rounded-md border cursor-pointer transition-colors ${
-                              !n.read
-                                ? isDarkMode
-                                  ? 'border-neutral-700 bg-neutral-800 text-white hover:bg-neutral-700'
-                                  : 'border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200'
-                                : isDarkMode
-                                ? 'border-neutral-800 text-neutral-500 dark:text-neutral-400 hover:text-white'
-                                : 'border-slate-200 text-slate-600 dark:text-slate-400 hover:text-slate-800'
-                            }`}
-                          >
-                            {!n.read ? 'Mark read' : 'Mark unread'}
-                          </button>
-                        )}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-start justify-between gap-2">
+                            <h4 className={`text-xs ${!n.read ? 'font-black' : 'font-semibold'}`}>
+                              {n.title}
+                            </h4>
+                            {onToggleNotificationRead && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onToggleNotificationRead(n.id);
+                                }}
+                                className={`text-[10px] font-bold shrink-0 px-2 py-0.5 rounded border cursor-pointer transition-colors ${
+                                  !n.read
+                                    ? isDarkMode
+                                      ? 'border-neutral-700 bg-neutral-800 text-white hover:bg-neutral-700'
+                                      : 'border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200'
+                                    : isDarkMode
+                                    ? 'border-neutral-800 text-neutral-400 hover:text-white'
+                                    : 'border-slate-200 text-slate-500 hover:text-slate-800'
+                                }`}
+                              >
+                                {!n.read ? 'Mark read' : 'Mark unread'}
+                              </button>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-neutral-500 dark:text-neutral-400 font-mono mt-1 block">
+                            {n.time}
+                          </span>
+                        </div>
                       </div>
-                      <span className="text-[10px] opacity-60 font-mono mt-1.5 block">
-                        {n.time}
-                      </span>
                     </div>
                   ))
                 )}

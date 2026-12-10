@@ -1137,9 +1137,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <div className="py-6 space-y-4">
               {(() => {
                 const goldInst = instruments.find((i) => i.symbol === 'XAUUSD') || instruments[0];
-                const goldBid = goldInst ? goldInst.bid : 3738.29;
-                const goldAsk = goldInst ? goldInst.ask : 3738.74;
-                const goldChange = goldInst ? goldInst.change24h : -2.48;
+                const goldBid = goldInst ? goldInst.bid : 4823.70;
+                const goldAsk = goldInst ? goldInst.ask : 4824.15;
+                const goldChange = goldInst ? goldInst.change24h : 0.40;
                 const isPositive = goldChange >= 0;
                 return (
                   <>
