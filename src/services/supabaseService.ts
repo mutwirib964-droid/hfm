@@ -6,6 +6,7 @@ import {
   getDeletedAccountNumbers,
   pickAuthoritativeAccount,
   isSkeletonZeroAccount,
+  isValidTransactionReference,
   calculateNetWalletFromLedger,
   reconcileWalletBalanceWithTransactions,
   mergeTransactionLists,
@@ -1461,24 +1462,51 @@ class SupabaseService {
           ) {
             const amt = Number(meta.amountUsd ?? meta.amount ?? 0);
             if (amt > 0) {
-              const ref = String(
+              const rawCandidateRef = String(
                 meta.payheroReference ||
                   meta.reference ||
                   meta.externalReference ||
                   meta.checkoutRequestId ||
                   meta.checkoutId ||
-                  meta.id ||
-                  `DB-DEP-${String(act.id || '').slice(0, 8).toUpperCase()}`
+                  ''
               ).trim();
-              const defaultStatus =
-                act.activity_type === 'DEPOSIT_CRYPTO_PENDING' ? 'PENDING' : 'COMPLETED';
-              const rawStatus = String(meta.status || defaultStatus).toUpperCase();
-              const status: 'COMPLETED' | 'PENDING' | 'FAILED' =
-                rawStatus === 'FAILED'
-                  ? 'FAILED'
-                  : rawStatus === 'PENDING'
-                  ? 'PENDING'
-                  : 'COMPLETED';
+              const ref = isValidTransactionReference(rawCandidateRef) ? rawCandidateRef : '';
+              const rawStatus = String(meta.status || '').toUpperCase();
+              const hasPayheroProof =
+                isValidTransactionReference(meta.payheroReference) ||
+                isValidTransactionReference(meta.mpesaReceiptNumber) ||
+                (isValidTransactionReference(meta.reference) &&
+                  /m-?pesa|stk|payhero/i.test(String(meta.method || '')) &&
+                  !(
+                    !meta.checkoutRequestId &&
+                    !meta.checkoutId &&
+                    !meta.mpesaReceiptNumber &&
+                    /^[0-9a-f-]{20,}$/i.test(String(meta.reference || ''))
+                  ));
+              const isAdminMethod =
+                /direct account adjustment|direct account deposit|institutional direct deposit|\badmin\b/i.test(
+                  String(meta.method || '')
+                ) || /^(DB-ADJ-|DB-DEP-|ADM-DEP-)/i.test(ref);
+              const isCryptoOrBankVerified =
+                /crypto|btc|eth|usdt|bank/i.test(String(meta.method || '')) &&
+                isValidTransactionReference(ref) &&
+                ref.length >= 8;
+
+              let status: 'COMPLETED' | 'PENDING' | 'FAILED' = 'FAILED';
+              if (act.activity_type === 'DEPOSIT_CRYPTO_PENDING') {
+                status =
+                  rawStatus === 'COMPLETED'
+                    ? 'COMPLETED'
+                    : rawStatus === 'FAILED'
+                    ? 'FAILED'
+                    : 'PENDING';
+              } else if (rawStatus === 'FAILED') {
+                status = 'FAILED';
+              } else if (rawStatus === 'PENDING') {
+                status = 'PENDING';
+              } else if (rawStatus === 'COMPLETED') {
+                status = hasPayheroProof || isAdminMethod || isCryptoOrBankVerified ? 'COMPLETED' : 'FAILED';
+              }
               const targetAcc = String(meta.targetAccount || 'VTM Wallet').trim();
               const parsedActTs = act.created_at ? new Date(act.created_at).getTime() : 0;
               const actTs = Number.isFinite(parsedActTs) ? parsedActTs : 0;
@@ -1616,10 +1644,10 @@ class SupabaseService {
                   server: isDemo ? 'VTMarkets-DemoServer' : 'VTMarkets-LiveServer1',
                   type: isDemo ? 'Demo' : 'Live',
                   tier: meta.tier || 'Premium',
-                  balance: isDemo ? 100000 : Number(meta.balance || 0),
-                  equity: isDemo ? 100000 : Number(meta.balance || 0),
+                  balance: isDemo ? 100000 : 0,
+                  equity: isDemo ? 100000 : 0,
                   margin: 0,
-                  freeMargin: isDemo ? 100000 : Number(meta.balance || 0),
+                  freeMargin: isDemo ? 100000 : 0,
                   marginLevel: 0,
                   currency: meta.currency || 'USD',
                   leverage: normalizeLeverageLabel(meta.leverage || '1:500'),
@@ -3787,6 +3815,24 @@ class SupabaseService {
     }
   ): Promise<boolean> {
     if (!this.config || !user?.email) return false;
+    const primaryRef = String(deposit.payheroReference || deposit.reference || '').trim();
+    if (deposit.status === 'COMPLETED') {
+      if (/^Instant Deposit$/i.test(String(deposit.method || '').trim())) {
+        return false;
+      }
+      if (!isValidTransactionReference(primaryRef)) {
+        return false;
+      }
+      if (/m-?pesa|stk|payhero/i.test(String(deposit.method || ''))) {
+        const hasProof =
+          isValidTransactionReference(deposit.payheroReference) ||
+          isValidTransactionReference(deposit.mpesaReceiptNumber) ||
+          isValidTransactionReference(deposit.checkoutRequestId || deposit.checkoutId);
+        if (!hasProof) {
+          return false;
+        }
+      }
+    }
     return await this.syncActivity(user, {
       type: 'DEPOSIT',
       description:
@@ -3838,6 +3884,9 @@ class SupabaseService {
     }
   ): Promise<boolean> {
     if (!user?.email) return false;
+    if (!isValidTransactionReference(withdrawal.reference)) {
+      return false;
+    }
 
     const rate = getUsdKesWithdrawRate() > 1 ? getUsdKesWithdrawRate() : 126.58;
     const exactAmountUsd = Number(Number(withdrawal.amountUsd || 0).toFixed(2));
@@ -4709,7 +4758,7 @@ class SupabaseService {
                 const accNum = String(act.metadata.accountNumber);
                 if (!deletedAccountNums.has(accNum) && !accountMap.has(accNum)) {
                   const isDemo = String(act.metadata.type || '').toLowerCase() === 'demo';
-                  const bal = isDemo ? 100000 : Number(act.metadata.balance || 0);
+                  const bal = isDemo ? 100000 : 0;
                   accountMap.set(accNum, {
                     id: `acc-${accNum}`,
                     accountNumber: accNum,

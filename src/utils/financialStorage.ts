@@ -188,11 +188,70 @@ export function pickAuthoritativeAccount(
     : chosen;
 }
 
+export function isValidTransactionReference(ref?: string | null): boolean {
+  if (!ref || typeof ref !== 'string') return false;
+  const trimmed = ref.trim();
+  if (trimmed.length < 5) return false;
+  if (/^(n\/?a|null|undefined|none|pending|test|fake|sim|mock)$/i.test(trimmed)) return false;
+  return true;
+}
+
+export function isVerifiedFundingTransaction(tx?: Transaction | null): boolean {
+  if (!tx || tx.type !== 'DEPOSIT') return false;
+  const status = String(tx.status || '').toUpperCase();
+  if (status !== 'COMPLETED') return false;
+
+  const amt = Math.abs(Number(tx.amount || 0));
+  if (!Number.isFinite(amt) || amt <= 0) return false;
+
+  const method = String(tx.method || '').trim();
+  const primaryRef = String(tx.payheroReference || tx.reference || '').trim();
+  const receipt = String(tx.mpesaReceiptNumber || '').trim();
+  const checkoutId = String(tx.checkoutRequestId || '').trim();
+
+  if (/^Instant Deposit$/i.test(method)) return false;
+
+  // Explicit Admin adjustments or institutional direct deposits
+  if (
+    /direct account adjustment|direct account deposit|institutional direct deposit|\badmin\b/i.test(method) ||
+    /^(DB-ADJ-|DB-DEP-|ADM-DEP-)/i.test(primaryRef)
+  ) {
+    return isValidTransactionReference(primaryRef);
+  }
+
+  // Verified PayHero M-PESA deposit (must carry a real PayHero ref, receipt, or checkout request ID)
+  if (/m-?pesa|stk|payhero/i.test(method)) {
+    const hasPayheroProof =
+      isValidTransactionReference(tx.payheroReference) ||
+      isValidTransactionReference(receipt) ||
+      (isValidTransactionReference(primaryRef) &&
+        !(/^[0-9a-f-]{20,}$/i.test(primaryRef) && !checkoutId && !receipt));
+    return hasPayheroProof;
+  }
+
+  // Admin-approved Crypto / Bank deposit with valid TxHash / reference
+  if (/crypto|btc|eth|usdt|trc20|erc20|bep20|bank/i.test(method)) {
+    return isValidTransactionReference(primaryRef) && primaryRef.length >= 8;
+  }
+
+  // Referral commission payout
+  if (/referral/i.test(method) && /^REF-CLAIM-/i.test(primaryRef)) {
+    return true;
+  }
+
+  return false;
+}
+
+export function hasVerifiedFundingSource(transactions?: Transaction[] | null): boolean {
+  if (!Array.isArray(transactions) || transactions.length === 0) return false;
+  return transactions.some((tx) => isVerifiedFundingTransaction(tx));
+}
+
 /**
- * Self-healing guard: if a WITHDRAWAL transaction is marked FAILED (e.g. capacity exceeded),
+ * Self-healing guard: if a WITHDRAWAL transaction is strictly marked FAILED (e.g. capacity exceeded),
  * yet its tx.id is still present in an account's appliedDebitTxIds WITHOUT a corresponding
  * `refund:<tx.id>` marker, the deduction was never refunded (or was overwritten by a stale poll).
- * Credits the exact USD amount back to that account once and stamps `refund:<tx.id>`.
+ * Credits the exact USD amount back to that Live account once and stamps `refund:<tx.id>`.
  */
 export function healUnrefundedFailedWithdrawals(
   accounts: TradingAccount[],
@@ -205,8 +264,11 @@ export function healUnrefundedFailedWithdrawals(
   const failedWithdrawals = transactions.filter((t) => {
     if (!t || t.type !== 'WITHDRAWAL' || !t.id) return false;
     const status = String(t.status || '').toUpperCase();
-    const details = String(t.details || '');
-    return status === 'FAILED' || /capacity exceeded|unsuccessful|failed|bounced back/i.test(details);
+    // Strict: ONLY heal withdrawals explicitly marked FAILED (never guess from arbitrary details text)
+    if (status !== 'FAILED') return false;
+    // Must have a valid reference and positive amount
+    const ref = String(t.reference || t.payheroReference || '').trim();
+    return isValidTransactionReference(ref) && Math.abs(Number(t.amount || 0)) > 0;
   });
 
   if (failedWithdrawals.length === 0) {
@@ -216,6 +278,7 @@ export function healUnrefundedFailedWithdrawals(
   let anyHealed = false;
   const nowTs = Date.now();
   const nextAccounts = accounts.map((acc) => {
+    if (!acc || acc.type !== 'Live') return acc;
     const appliedList = (acc.appliedDebitTxIds || []).filter(Boolean);
     if (appliedList.length === 0) return acc;
     const appliedSet = new Set(appliedList);
@@ -274,7 +337,7 @@ export function reconcileWalletBalanceWithTransactions(
     return safeRaw;
   }
 
-  // Filter for non-failed transactions that directly affect the central VTM Wallet
+  // Filter for non-failed verified transactions that directly affect the central VTM Wallet
   const walletTxs = transactions.filter((t) => {
     if (!t) return false;
     const status = String(t.status || 'COMPLETED').toUpperCase();
@@ -289,10 +352,14 @@ export function reconcileWalletBalanceWithTransactions(
       return false;
     }
     if (t.type === 'DEPOSIT') {
-      return /wallet/i.test(acc) || /wallet/i.test(details);
+      return isVerifiedFundingTransaction(t) && (/wallet/i.test(acc) || /wallet/i.test(details));
     }
     if (t.type === 'INTERNAL_TRANSFER') {
-      return /wallet/i.test(acc) || /wallet/i.test(details);
+      return (
+        isValidTransactionReference(t.reference) &&
+        (/wallet/i.test(acc) || /wallet/i.test(details)) &&
+        !/demo/i.test(details)
+      );
     }
     if (t.type === 'WITHDRAWAL') {
       return /wallet/i.test(acc) || /wallet/i.test(details);
@@ -309,64 +376,21 @@ export function reconcileWalletBalanceWithTransactions(
   const latestWalletTx = walletTxs[0];
   const latestDetails = String(latestWalletTx.details || '');
 
-  // If the most recent wallet transaction explicitly recorded the resulting wallet balance (New Bal: $X.XX),
-  // that balance is 100% authoritative (e.g. after a full or partial withdrawal, transfer, or deposit).
+  // If the most recent verified wallet transaction explicitly recorded the resulting wallet balance (New Bal: $X.XX),
+  // use it only if it matches or lowers unbacked jumps (never let an unverified tx create money).
   const newBalMatch = latestDetails.match(/New Bal:\s*\$([0-9,]+(?:\.[0-9]+)?)/i);
   if (newBalMatch && newBalMatch[1]) {
     const parsedNewBal = Number(newBalMatch[1].replace(/,/g, ''));
     if (Number.isFinite(parsedNewBal)) {
-      return Math.max(0, Number(parsedNewBal.toFixed(2)));
+      const clampedNewBal = Math.max(0, Number(parsedNewBal.toFixed(2)));
+      // Never allow an old deposit's "New Bal" to inflate a wallet above safeRaw unless safeRaw === 0 and it's a verified recent deposit/transfer/admin adjustment
+      if (clampedNewBal <= safeRaw || latestWalletTx.type === 'INTERNAL_TRANSFER' || /admin/i.test(String(latestWalletTx.method || '')) || isVerifiedFundingTransaction(latestWalletTx)) {
+        return clampedNewBal;
+      }
     }
   }
 
-  // If the latest wallet transaction is a withdrawal or a transfer OUT of the wallet without a New Bal tag,
-  // never re-credit a $0 wallet balance.
-  const isDebitFromWallet =
-    latestWalletTx.type === 'WITHDRAWAL' ||
-    (latestWalletTx.type === 'INTERNAL_TRANSFER' &&
-      (/wallet.*➔/i.test(latestDetails) || /from\s+.*wallet/i.test(latestDetails)));
-
-  if (isDebitFromWallet) {
-    return safeRaw;
-  }
-
-  // Strict rule: Users who already used their wallet balance (either withdrew, transferred to an account,
-  // or funded/traded with a Live account) must NEVER be credited again when their wallet balance is $0.
-  // Only recover a missing wallet deposit if the user deposited to their wallet and NEVER withdrew,
-  // NEVER transferred out, and NEVER traded/used a Live account.
-  const hasAnyWithdrawal = walletTxs.some((t) => t.type === 'WITHDRAWAL');
-  const hasAnyInternalTransfer = transactions.some(
-    (t) =>
-      t &&
-      t.type === 'INTERNAL_TRANSFER' &&
-      String(t.status || 'COMPLETED').toUpperCase() !== 'FAILED'
-  );
-  const hasUsedLiveAccount =
-    Array.isArray(accounts) &&
-    accounts.some(
-      (a) =>
-        a &&
-        a.type === 'Live' &&
-        (Number(a.balance || 0) > 0 ||
-          Number(a.equity || 0) > 0 ||
-          Boolean(a.lastTradeAt) ||
-          Boolean(a.lastDepositAt) ||
-          Boolean(a.lastActivityAt))
-    );
-
-  const amt = Math.abs(Number(latestWalletTx.amount || 0));
-  if (
-    latestWalletTx.type === 'DEPOSIT' &&
-    String(latestWalletTx.status || 'COMPLETED').toUpperCase() === 'COMPLETED' &&
-    safeRaw <= 0 &&
-    amt > 0 &&
-    !hasAnyWithdrawal &&
-    !hasAnyInternalTransfer &&
-    !hasUsedLiveAccount
-  ) {
-    return Number(amt.toFixed(2));
-  }
-
+  // Never auto-recredit a $0 wallet from historical deposits; balances come strictly from verified server state
   return safeRaw;
 }
 
@@ -1631,12 +1655,13 @@ export function sanitizeRealTransactions(txs?: Transaction[] | null): Transactio
     // Strip any old synthetic failed withdrawal records
     if (tx.type === 'WITHDRAWAL' && String(tx.reference || '').startsWith('FAIL-WTH-')) continue;
 
-    const primaryRef = String(tx.payheroReference || tx.reference || '').trim();
-    const dedupeKey = String(tx.id || primaryRef || `${tx.type}-${tx.timestamp}`);
+    const rawPrimaryRef = String(tx.payheroReference || tx.reference || '').trim();
+    const cleanedPrimaryRef = isValidTransactionReference(rawPrimaryRef) ? rawPrimaryRef : '';
+    const dedupeKey = String(tx.id || cleanedPrimaryRef || `${tx.type}-${tx.timestamp}`);
     const extraKeys =
       tx.type === 'DEPOSIT'
         ? [
-            tx.reference ? `ref:${String(tx.reference).trim()}` : '',
+            tx.reference && isValidTransactionReference(String(tx.reference)) ? `ref:${String(tx.reference).trim()}` : '',
             tx.checkoutRequestId ? `ck:${String(tx.checkoutRequestId).trim()}` : '',
             tx.externalReference ? `ext:${String(tx.externalReference).trim()}` : '',
             tx.mpesaReceiptNumber ? `rcpt:${String(tx.mpesaReceiptNumber).trim()}` : '',
@@ -1644,13 +1669,13 @@ export function sanitizeRealTransactions(txs?: Transaction[] | null): Transactio
         : [];
     if (
       seenIds.has(dedupeKey) ||
-      (primaryRef && seenIds.has(`ref:${primaryRef}`)) ||
+      (cleanedPrimaryRef && seenIds.has(`ref:${cleanedPrimaryRef}`)) ||
       extraKeys.some((k) => seenIds.has(k))
     ) {
       continue;
     }
     seenIds.add(dedupeKey);
-    if (primaryRef) seenIds.add(`ref:${primaryRef}`);
+    if (cleanedPrimaryRef) seenIds.add(`ref:${cleanedPrimaryRef}`);
     extraKeys.forEach((k) => seenIds.add(k));
 
     let normalizedStatus: Transaction['status'] = tx.status;
@@ -1659,8 +1684,13 @@ export function sanitizeRealTransactions(txs?: Transaction[] | null): Transactio
       const detailsStr = String(tx.details || '');
       const isFailedWithdrawal =
         raw === 'FAILED' ||
+        raw === 'REJECTED' ||
+        raw === 'CANCELLED' ||
         /capacity exceeded|unsuccessful|failed|bounced back/i.test(detailsStr);
       if (isFailedWithdrawal) {
+        normalizedStatus = 'FAILED';
+      } else if (!cleanedPrimaryRef) {
+        // Strict: a withdrawal with no valid reference must NEVER be treated as COMPLETED
         normalizedStatus = 'FAILED';
       } else if (raw === 'PENDING') {
         const elapsed = Date.now() - (tx.timestamp || 0);
@@ -1698,6 +1728,8 @@ export function sanitizeRealTransactions(txs?: Transaction[] | null): Transactio
     } else if (tx.type === 'WITHDRAWAL' && normalizedStatus === 'FAILED') {
       cleanedDetails = /capacity exceeded|bounced back/i.test(String(tx.details || ''))
         ? 'Customer wallet capacity exceeded'
+        : !cleanedPrimaryRef
+        ? 'Blocked: Missing withdrawal reference'
         : String(tx.details || 'Withdrawal unsuccessful')
             .replace(/\s*•?\s*\$?[\d,.]+\s*(?:USD\s*)?bounced back.*$/i, '')
             .trim();
@@ -1736,7 +1768,7 @@ export function sanitizeRealTransactions(txs?: Transaction[] | null): Transactio
 
     result.push({
       ...tx,
-      reference: primaryRef || tx.reference,
+      reference: cleanedPrimaryRef || (isValidTransactionReference(tx.reference) ? String(tx.reference).trim() : ''),
       method: cleanedMethod,
       details: cleanedDetails,
       status: normalizedStatus,
@@ -1921,12 +1953,13 @@ export function getAllPlatformTransactions(): {
 
     txs.forEach((tx) => {
       const txIdKey = String(tx.id || `tx-${u.id}-${tx.timestamp}`);
-      const primaryRef = String(
+      const rawPrimaryRef = String(
         tx.payheroReference ||
           tx.reference ||
           (tx as any).referenceId ||
-          `REF-${String(tx.id || '').slice(-8).toUpperCase()}`
+          ''
       ).trim();
+      const primaryRef = isValidTransactionReference(rawPrimaryRef) ? rawPrimaryRef : '';
       const scopedIdKey = `${cleanEmail}|${txIdKey}`;
       const scopedRefKey = primaryRef ? `${cleanEmail}|ref:${primaryRef}` : '';
       if (seenTxKeys.has(scopedIdKey) || (scopedRefKey && seenTxKeys.has(scopedRefKey))) return;
@@ -2461,8 +2494,17 @@ export function executeInternalTransfer(
     // Deduct exact amount from wallet
     updatedWallet = Number((updatedWallet - cleanAmount).toFixed(2));
 
-    // Add exact amount to destination account
+    // Add exact amount to destination Live account (strictly reject Demo accounts)
     const targetAcc = updatedAccounts[targetIdx];
+    if (String(targetAcc.type || '').toLowerCase() !== 'live') {
+      return {
+        success: false,
+        message: 'Internal transfers are only allowed between VTM Wallet and Live trading accounts. Demo accounts cannot participate.',
+        newWalletBalance: currentState.walletBalance,
+        newAccounts: currentState.accounts,
+        newTransactions: currentState.transactions,
+      };
+    }
     const newBal = Number((targetAcc.balance + cleanAmount).toFixed(2));
     const newEq = Number((targetAcc.equity + cleanAmount).toFixed(2));
     const newFree = Number((targetAcc.freeMargin + cleanAmount).toFixed(2));
@@ -2496,6 +2538,15 @@ export function executeInternalTransfer(
     }
 
     const sourceAcc = updatedAccounts[sourceIdx];
+    if (String(sourceAcc.type || '').toLowerCase() !== 'live') {
+      return {
+        success: false,
+        message: 'Demo virtual funds cannot be transferred to VTM Wallet.',
+        newWalletBalance: currentState.walletBalance,
+        newAccounts: currentState.accounts,
+        newTransactions: currentState.transactions,
+      };
+    }
     const usedMargin = sourceAcc.margin || 0;
     const availableToTransfer = Number(Math.max(0, sourceAcc.balance - usedMargin).toFixed(2));
 
@@ -2565,6 +2616,19 @@ export function executeInternalTransfer(
     }
 
     const sourceAcc = updatedAccounts[sourceIdx];
+    const targetAcc = updatedAccounts[targetIdx];
+    if (
+      String(sourceAcc.type || '').toLowerCase() !== 'live' ||
+      String(targetAcc.type || '').toLowerCase() !== 'live'
+    ) {
+      return {
+        success: false,
+        message: 'Internal transfers are strictly restricted to Live trading accounts. Demo accounts cannot participate.',
+        newWalletBalance: currentState.walletBalance,
+        newAccounts: currentState.accounts,
+        newTransactions: currentState.transactions,
+      };
+    }
     const usedMargin = sourceAcc.margin || 0;
     const available = Number(Math.max(0, sourceAcc.balance - usedMargin).toFixed(2));
     if (available < cleanAmount) {
@@ -2589,7 +2653,6 @@ export function executeInternalTransfer(
     };
 
     // Add to target
-    const targetAcc = updatedAccounts[targetIdx];
     updatedAccounts[targetIdx] = {
       ...targetAcc,
       balance: Number((targetAcc.balance + cleanAmount).toFixed(2)),
@@ -3046,7 +3109,7 @@ export async function adminResolveCryptoDeposit(params: {
       saveUserFinancials(user, updatedState, true);
 
       await Promise.allSettled([
-        supabaseService.syncUserFinancials(user, updatedState),
+        supabaseService.syncUserFinancials(user, updatedState, { authoritativeOverride: true }),
         supabaseService.saveDeposit(user, {
           id: updatedTx.id,
           targetAccount: isWalletTarget || !creditedToAccount ? 'VTM Wallet' : targetAccStr,
@@ -3084,7 +3147,7 @@ export async function adminResolveCryptoDeposit(params: {
       saveUserFinancials(user, updatedState, true);
 
       await Promise.allSettled([
-        supabaseService.syncUserFinancials(user, updatedState),
+        supabaseService.syncUserFinancials(user, updatedState, { authoritativeOverride: true }),
         supabaseService.saveDeposit(user, {
           id: updatedTx.id,
           targetAccount: isWalletTarget ? 'VTM Wallet' : targetAccStr,

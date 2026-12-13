@@ -71,6 +71,7 @@ export interface PayHeroStatusResponse {
   friendlyTitle?: string;
   isDelayed?: boolean;
   suspension?: DepositSuspensionState;
+  source?: string;
   data?: any;
   raw?: any;
 }
@@ -770,6 +771,7 @@ export async function checkStkPaymentStatus(
         friendlyTitle,
         isDelayed: Boolean(data.isDelayed),
         suspension: data.suspension,
+        source: data.source,
         data: data.data || data,
         raw: data,
       };

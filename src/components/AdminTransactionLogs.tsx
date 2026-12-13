@@ -319,13 +319,8 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
       rawCallbackResponse: mockCallbackPayload,
     };
 
-    // Post to server /api/payhero-callback endpoint
+    // Record simulated audit log directly without triggering the live PayHero webhook endpoint
     try {
-      await fetch('/api/payhero-callback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(mockCallbackPayload),
-      });
       await payheroService.postAuditLog(newLogRecord);
     } catch {}
 

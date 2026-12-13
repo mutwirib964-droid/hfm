@@ -35,6 +35,7 @@ import {
 } from '../services/payheroService';
 import { supabaseService } from '../services/supabaseService';
 import { maskPhoneNumber } from '../utils/countryPhoneConfig';
+import { hasVerifiedFundingSource, isValidTransactionReference } from '../utils/financialStorage';
 
 interface WalletTabProps {
   accounts: TradingAccount[];
@@ -301,6 +302,11 @@ export const WalletTab: React.FC<WalletTabProps> = ({
   // Trigger Withdrawal (Validates min $35 for M-PESA/Bank, min $50 for Crypto; records PENDING for 3s then shifts to SUCCESSFUL automatically)
   const handleStartWithdrawal = async () => {
     setWithdrawError(null);
+    const isAdminUserRole = currentUser?.role === 'admin';
+    if (!isAdminUserRole && !hasVerifiedFundingSource(transactions)) {
+      setWithdrawError('Withdrawals require at least one verified deposit or approved account credit.');
+      return;
+    }
     const maxAvailable = getWithdrawableBalance(withdrawSource);
     const methodLabel =
       withdrawMethod === 'crypto'
@@ -365,6 +371,10 @@ export const WalletTab: React.FC<WalletTabProps> = ({
         : withdrawMethod === 'bank'
         ? `BNK-${selectedBankInfo.id.toUpperCase()}-${Math.floor(10000000 + Math.random() * 90000000)}`
         : `B2C${Math.floor(100000000 + Math.random() * 900000000)}`;
+    if (!isValidTransactionReference(receipt)) {
+      setWithdrawError('Unable to generate a valid withdrawal reference.');
+      return;
+    }
     setWithdrawReceipt(receipt);
     setWithdrawCountdown(3);
     setWithdrawStep('PROCESSING');
@@ -825,6 +835,10 @@ export const WalletTab: React.FC<WalletTabProps> = ({
                               hour: '2-digit',
                               minute: '2-digit',
                             })}
+                            {' · '}
+                            {isValidTransactionReference(tx.payheroReference || tx.reference)
+                              ? `Ref: ${tx.payheroReference || tx.reference}`
+                              : 'Missing Reference'}
                           </span>
                         </div>
                       </div>

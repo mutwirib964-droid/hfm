@@ -108,6 +108,8 @@ import {
   reconcileWalletBalanceWithTransactions,
   isDepositAlreadyCredited,
   acquireDepositCreditLock,
+  isValidTransactionReference,
+  hasVerifiedFundingSource,
 } from './utils/financialStorage';
 import { supabaseService, UserPlatformSettings } from './services/supabaseService';
 import { getUsdKesWithdrawRate } from './services/payheroService';
@@ -2192,6 +2194,10 @@ export default function App() {
         if (acc.id === targetId || acc.accountNumber === targetId) {
           previousBal = acc.balance;
           targetAccNum = acc.accountNumber;
+          // Strict invariant: a $0.00 Live account cannot generate positive trade profit
+          if (String(acc.type || '').toLowerCase() === 'live' && previousBal <= 0 && pnlDelta > 0) {
+            return acc;
+          }
           newBal = Math.max(0, Number((acc.balance + pnlDelta).toFixed(2)));
           const newEq = Math.max(0, Number(newBal.toFixed(2)));
           const newFree = Math.max(0, Number((newEq - (acc.margin || 0)).toFixed(2)));
@@ -2215,6 +2221,9 @@ export default function App() {
       ) {
         previousBal = currentSelected.balance;
         targetAccNum = currentSelected.accountNumber;
+        if (String(currentSelected.type || '').toLowerCase() === 'live' && previousBal <= 0 && pnlDelta > 0) {
+          return null;
+        }
         newBal = Math.max(0, Number((currentSelected.balance + pnlDelta).toFixed(2)));
         const newEq = Math.max(0, Number(newBal.toFixed(2)));
         const newFree = Math.max(0, Number((newEq - (currentSelected.margin || 0)).toFixed(2)));
@@ -3278,6 +3287,21 @@ export default function App() {
     const freeMargin = Number(Math.max(0, equity - currentUsedMargin).toFixed(2));
 
     const isDemo = String(activeAcc.type).toLowerCase() === 'demo';
+    const isAdminSession =
+      userRoleRef.current === 'admin' || currentUserRef.current?.role === 'admin';
+
+    if (
+      !isDemo &&
+      !isAdminSession &&
+      !hasVerifiedFundingSource(transactionsRef.current) &&
+      Number(activeAcc.lastDepositAt || 0) <= 0
+    ) {
+      return {
+        allowed: false,
+        title: 'Verified Deposit Required',
+        message: 'Live account trading requires a verified completed deposit or admin funding credit.',
+      };
+    }
 
     if (balance <= 0.1 || equity <= 0.1 || freeMargin <= 0.05) {
       return {
@@ -3910,8 +3934,8 @@ export default function App() {
             (pos.accountNumber && a.accountNumber === pos.accountNumber)
         ) ||
         (!pos.accountId && !pos.accountNumber
-          ? accountsRef.current.find((a) => a.type === 'Demo') || selectedAccountRef.current
-          : selectedAccountRef.current);
+          ? accountsRef.current.find((a) => a.type === 'Demo') || undefined
+          : undefined);
 
       // Negative-balance protection: a closed trade cannot reduce account balance below $0.00
       const currentAccForClamp = owningAccForPos;
@@ -4370,12 +4394,14 @@ export default function App() {
     details?: string;
   }) => {
     const amountUsd = Number((params.amount || 0).toFixed(2));
-    const txStatus = params.status || 'COMPLETED';
-    // Requirement 1: Store PayHero's `reference` as the primary payment transaction reference
+    const txStatus = params.status || 'PENDING';
+    // Only use explicit gateway/external reference (never fabricate a synthetic VTM-DEP ref for COMPLETED deposits)
+    const explicitRef = String(params.payheroReference || params.reference || '').trim();
     const primaryRef =
-      params.payheroReference ||
-      params.reference ||
-      `VTM-DEP-${Math.floor(10000000 + Math.random() * 90000000)}`;
+      explicitRef ||
+      (txStatus !== 'COMPLETED'
+        ? `VTM-DEP-${Math.floor(10000000 + Math.random() * 90000000)}`
+        : '');
     const txId = params.id || `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     const candidateKeys = [
@@ -4549,6 +4575,40 @@ export default function App() {
     const existingIdx = findMatchingDepositIndex();
     const existingTx = existingIdx >= 0 ? transactionsRef.current[existingIdx] : null;
 
+    // Strict funding guard: Never allow client-side COMPLETED deposit without verified gateway reference/proof
+    const cleanMethod = String(params.method || '').trim();
+    const resolvedCandidateRef = String(
+      params.payheroReference ||
+        existingTx?.payheroReference ||
+        params.reference ||
+        existingTx?.reference ||
+        ''
+    ).trim();
+    const resolvedCheckoutRequestId = params.checkoutRequestId || existingTx?.checkoutRequestId;
+    const resolvedMpesaReceipt = params.mpesaReceiptNumber || existingTx?.mpesaReceiptNumber;
+    const resolvedExternalRef = params.externalReference || existingTx?.externalReference;
+    const isAdminSession =
+      userRoleRef.current === 'admin' || currentUserRef.current?.role === 'admin';
+
+    if (/^Instant Deposit$/i.test(cleanMethod)) {
+      return;
+    }
+    if (!isValidTransactionReference(resolvedCandidateRef)) {
+      return;
+    }
+    if (/m-?pesa|stk|payhero/i.test(cleanMethod)) {
+      const hasPayheroProof =
+        isValidTransactionReference(params.payheroReference || existingTx?.payheroReference) ||
+        isValidTransactionReference(resolvedMpesaReceipt) ||
+        isValidTransactionReference(resolvedCheckoutRequestId);
+      if (!hasPayheroProof) {
+        return;
+      }
+    }
+    if (/crypto|btc|eth|usdt|trc20|erc20|bep20|card/i.test(cleanMethod) && !isAdminSession) {
+      return;
+    }
+
     // Requirement 8: Prevent duplicate wallet credits by ensuring each confirmed transaction is credited only once
     const lockKeys = [
       existingTx?.id || txId,
@@ -4572,15 +4632,7 @@ export default function App() {
       return;
     }
 
-    const resolvedPrimaryRef =
-      params.payheroReference ||
-      existingTx?.payheroReference ||
-      params.reference ||
-      existingTx?.reference ||
-      primaryRef;
-    const resolvedCheckoutRequestId = params.checkoutRequestId || existingTx?.checkoutRequestId;
-    const resolvedMpesaReceipt = params.mpesaReceiptNumber || existingTx?.mpesaReceiptNumber;
-    const resolvedExternalRef = params.externalReference || existingTx?.externalReference;
+    const resolvedPrimaryRef = resolvedCandidateRef;
 
     const isWalletDepositTarget =
       params.targetAccount === 'HF Wallet' ||
@@ -4840,6 +4892,7 @@ export default function App() {
       (t) => (t.id === txId || (reference && t.reference === reference)) && t.type === 'WITHDRAWAL'
     );
     if (!existingTx || existingTx.status === 'COMPLETED' || existingTx.status === 'FAILED') return;
+    if (!isValidTransactionReference(existingTx.reference || reference)) return;
     if (finalizingWithdrawalsRef.current.has(existingTx.id)) return;
     finalizingWithdrawalsRef.current.add(existingTx.id);
 
@@ -5238,6 +5291,23 @@ export default function App() {
       sourceAcc === 'HF Wallet' ||
       sourceAcc.toLowerCase().includes('wallet');
 
+    const isAdminSession =
+      userRoleRef.current === 'admin' || currentUserRef.current?.role === 'admin';
+    if (!isAdminSession && !hasVerifiedFundingSource(transactionsRef.current)) {
+      const failReason = 'Withdrawal blocked: Account has no verified PayHero deposit or approved funding source.';
+      triggerActionPopup({
+        type: 'WITHDRAWAL_FAILED',
+        title: 'Verified Funding Required',
+        subtitle: failReason,
+        details: {
+          amount: amountUsd,
+          method: params.method,
+          reason: failReason,
+        },
+      });
+      return;
+    }
+
     let availableFunds = 0;
     if (isWalletSource) {
       availableFunds = Number((walletBalanceRef.current || 0).toFixed(2));
@@ -5255,6 +5325,14 @@ export default function App() {
           type: 'WITHDRAWAL_FAILED',
           title: 'Withdrawal Failed',
           subtitle: `Selected source account (${sourceAcc}) could not be located.`,
+        });
+        return;
+      }
+      if (String(targetAcc.type || '').toLowerCase() !== 'live') {
+        triggerActionPopup({
+          type: 'WITHDRAWAL_FAILED',
+          title: 'Demo Funds Protected',
+          subtitle: 'Withdrawals are strictly restricted to verified Live accounts and VTM Wallet.',
         });
         return;
       }
@@ -5278,8 +5356,17 @@ export default function App() {
       return;
     }
 
+    const ref = String(params.reference || '').trim();
+    if (!isValidTransactionReference(ref)) {
+      triggerActionPopup({
+        type: 'WITHDRAWAL_FAILED',
+        title: 'Missing Transaction Reference',
+        subtitle: 'Every withdrawal requires a valid transaction reference.',
+      });
+      return;
+    }
+
     const withdrawTs = Date.now();
-    const ref = params.reference || `B2C${Math.floor(100000000 + Math.random() * 900000000)}`;
     const txId = `tx-${withdrawTs}-${Math.random().toString(36).slice(2, 6)}`;
 
     // Instantly deduct amount from source account/wallet immediately upon initiating withdrawal so balance updates right away even if navigating away or offline
@@ -5536,9 +5623,9 @@ export default function App() {
   };
 
   const handleResetDemo = () => {
-    if (!selectedAccount) return;
+    if (!selectedAccount || String(selectedAccount.type || '').toLowerCase() !== 'demo') return;
     const nextAccounts = accounts.map((acc) =>
-      acc.id === selectedAccount.id
+      acc.id === selectedAccount.id && String(acc.type || '').toLowerCase() === 'demo'
         ? { ...acc, balance: 100000, equity: 100000, margin: 0, freeMargin: 100000 }
         : acc
     );
@@ -5598,12 +5685,8 @@ export default function App() {
 
       const rawBalance =
         isTargetSelected && selectedAccountRef.current
-          ? Math.max(
-              Number(targetAcc.balance || 0),
-              Number(selectedAccountRef.current.balance || 0),
-              Number(selectedAccountRef.current.equity || 0)
-            )
-          : Math.max(Number(targetAcc.balance || 0), Number(targetAcc.equity || 0));
+          ? Math.max(0, Number(targetAcc.balance || 0), Number(selectedAccountRef.current.balance || 0))
+          : Math.max(0, Number(targetAcc.balance || 0));
 
       const transferredToWallet =
         targetAcc.type === 'Live' && rawBalance > 0
@@ -6672,7 +6755,7 @@ export default function App() {
       trade.accountNumber ||
       parentRunForClose?.accountNumber ||
       accountsRef.current.find((a) => a.type === 'Demo')?.id ||
-      selectedAccountRef.current?.id;
+      null;
     const updatedAcc = commitAccountBalanceChange(profitUsd, ownerAccId, {
       type: 'REALIZED_TRADE_PNL',
       referenceId: trade.id,
@@ -6984,7 +7067,7 @@ export default function App() {
             ? accountsRef.current.find(
                 (a) => a.id === targetAccIdOrNum || a.accountNumber === targetAccIdOrNum
               )
-            : selectedAccountRef.current || accountsRef.current.find((a) => a.type === 'Demo'));
+            : accountsRef.current.find((a) => a.type === 'Demo'));
 
         if (!tradeOwningAcc) return;
 

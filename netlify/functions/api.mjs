@@ -15,6 +15,9 @@ import {
   getAdminEnvConfig,
   isValidUuid,
   deterministicUuidFromEmail,
+  isValidServerTxReference,
+  verifyPayHeroTransactionWithGateway,
+  validateAndSanitizeClientFinancialMutation,
 } from '../../server/supabaseProxy.mjs';
 import {
   checkAndEnforceDepositAllowed,
@@ -110,6 +113,7 @@ let tvWs = null;
 let tvSession = null;
 let lastWsActivityAt = 0;
 const webhookStore = new Map();
+const settledTradeIds = new Set();
 const syncedMarketerWithdrawalIds = new Set();
 let cachedMerchantLookup = { accountId: '', merchantName: '', fetchedAt: 0 };
 
@@ -1417,6 +1421,13 @@ export async function handler(event) {
         ? Buffer.from(event.body, 'base64').toString('utf-8')
         : event.body || '';
       const parsedBody = body || {};
+      if (parsedBody?.simulated === true || event.headers?.['x-vtm-simulation']) {
+        return {
+          statusCode: 403,
+          headers: corsHeaders,
+          body: JSON.stringify({ success: false, error: 'Simulated callbacks are forbidden on live endpoint.' }),
+        };
+      }
       const evalResult = evaluatePayHeroPayload(parsedBody);
 
       const candidateKeys = Array.from(
@@ -1461,7 +1472,28 @@ export async function handler(event) {
         };
       }
 
+      let verifiedGwReceipt = '';
+      let verifiedGwAmountKes = 0;
+      let verifiedGwRef = '';
+      if (evalResult.isSuccess) {
+        const gwCheck = await verifyPayHeroTransactionWithGateway({ candidateKeys });
+        if (!gwCheck.verified) {
+          return {
+            statusCode: 403,
+            headers: corsHeaders,
+            body: JSON.stringify({
+              success: false,
+              error: gwCheck.reason || 'Unverified PayHero callback rejected.',
+            }),
+          };
+        }
+        verifiedGwReceipt = gwCheck.receiptNumber || '';
+        verifiedGwAmountKes = Number(gwCheck.amountKes || 0);
+        verifiedGwRef = gwCheck.payheroReference || '';
+      }
+
       const resolvedPayheroRef =
+        verifiedGwRef ||
         evalResult.payheroReference ||
         existingRecord?.payhero_reference ||
         existingRecord?.reference ||
@@ -1477,19 +1509,8 @@ export async function handler(event) {
         existingRecord?.external_reference ||
         '';
       const resolvedReceipt = evalResult.isSuccess
-        ? evalResult.receiptNumber || existingRecord?.MpesaReceiptNumber || null
+        ? verifiedGwReceipt || evalResult.receiptNumber || existingRecord?.MpesaReceiptNumber || null
         : null;
-
-      console.log('[PayHero Netlify Callback Diagnostic] Specific result code:', evalResult.resultCode, {
-        rawStatus: evalResult.rawStatus,
-        payheroReference: resolvedPayheroRef,
-        checkoutRequestId: resolvedCheckoutRequestId,
-        externalReference: resolvedExternalRef,
-        mpesaReceiptNumber: resolvedReceipt,
-        isSuccess: evalResult.isSuccess,
-        isFailed: evalResult.isFailed,
-        resultDesc: evalResult.resultDesc,
-      });
 
       const normalizedStatus = evalResult.isSuccess ? 'COMPLETED' : evalResult.isFailed ? 'FAILED' : 'PENDING';
       const nowTs = Date.now();
@@ -1497,6 +1518,7 @@ export async function handler(event) {
       const enrichedRecord = {
         ...(existingRecord || {}),
         ...parsedBody,
+        amount: verifiedGwAmountKes > 0 ? verifiedGwAmountKes : Number(parsedBody.amount || parsedBody.response?.Amount || existingRecord?.amountKes || 0),
         status: normalizedStatus.toLowerCase(),
         success: evalResult.isSuccess,
         failed: evalResult.isFailed,
@@ -1924,6 +1946,7 @@ export async function handler(event) {
           rawStkStatus !== 'cancelled' &&
           rawStkStatus !== 'canceled' &&
           rawStkStatus !== 'rejected' &&
+          (Boolean(payheroRef) || Boolean(checkoutRequestId)) &&
           (data.success === true ||
             rawStkStatus === 'success' ||
             rawStkStatus === 'pending' ||
@@ -2212,6 +2235,7 @@ export async function handler(event) {
                     success: evalStatus.isSuccess,
                     failed: evalStatus.isFailed,
                     confirmed: evalStatus.isSuccess,
+                    amount: evalStatus.amountKes || cached?.amountKes || 0,
                     reference: resolvedPhRef,
                     payhero_reference: resolvedPhRef,
                     CheckoutRequestID: resolvedCkId || undefined,
@@ -2225,6 +2249,32 @@ export async function handler(event) {
                     data: statusData,
                   };
                   for (const k of searchKeys) webhookStore.set(k, cached);
+                  if (evalStatus.isSuccess) {
+                    try {
+                      await fetch(`${sbUrlDefault}/rest/v1/user_activities`, {
+                        method: 'POST',
+                        headers: buildSupabaseHeaders(sbKeyDefault, {
+                          'Content-Type': 'application/json',
+                          Prefer: 'return=minimal',
+                        }),
+                        body: JSON.stringify({
+                          user_email: statusSession.email,
+                          activity_type: 'PAYHERO_WEBHOOK',
+                          description: evalStatus.resultDesc || 'Payment confirmed by PayHero API',
+                          device_id: resolvedPhRef || resolvedCkId || resolvedExtRef || 'payhero',
+                          metadata: {
+                            keys: Array.from(new Set([...searchKeys, resolvedPhRef, resolvedCkId, resolvedExtRef].filter(Boolean))),
+                            payhero_reference: resolvedPhRef,
+                            checkout_request_id: resolvedCkId,
+                            external_reference: resolvedExtRef,
+                            mpesa_receipt_number: evalStatus.receiptNumber || null,
+                            record: cached,
+                          },
+                        }),
+                        signal: AbortSignal.timeout(2500),
+                      });
+                    } catch {}
+                  }
                   break;
                 }
               }
@@ -2301,6 +2351,32 @@ export async function handler(event) {
                       data: matched,
                     };
                     for (const k of searchKeys) webhookStore.set(k, cached);
+                    if (evalMatched.isSuccess) {
+                      try {
+                        await fetch(`${sbUrlDefault}/rest/v1/user_activities`, {
+                          method: 'POST',
+                          headers: buildSupabaseHeaders(sbKeyDefault, {
+                            'Content-Type': 'application/json',
+                            Prefer: 'return=minimal',
+                          }),
+                          body: JSON.stringify({
+                            user_email: statusSession.email,
+                            activity_type: 'PAYHERO_WEBHOOK',
+                            description: evalMatched.resultDesc || 'Payment confirmed by PayHero API',
+                            device_id: resolvedPhRef || resolvedCkId || resolvedExtRef || 'payhero',
+                            metadata: {
+                              keys: Array.from(new Set([...searchKeys, resolvedPhRef, resolvedCkId, resolvedExtRef].filter(Boolean))),
+                              payhero_reference: resolvedPhRef,
+                              checkout_request_id: resolvedCkId,
+                              external_reference: resolvedExtRef,
+                              mpesa_receipt_number: evalMatched.receiptNumber || null,
+                              record: cached,
+                            },
+                          }),
+                          signal: AbortSignal.timeout(2500),
+                        });
+                      } catch {}
+                    }
                   }
                 }
               }
@@ -2360,6 +2436,7 @@ export async function handler(event) {
               confirmed: evalCached.isSuccess,
               pending: false,
               failed: evalCached.isFailed,
+              source: 'payhero_api_or_webhook',
               reference: resolvedPayheroRef,
               payheroReference: resolvedPayheroRef,
               payhero_reference: resolvedPayheroRef,
@@ -2525,6 +2602,106 @@ export async function handler(event) {
       }
       return Number(raw.toFixed(2));
     };
+
+    if (rawPath.includes('close-position')) {
+      const engSession = verifySessionToken(event.headers?.authorization || event.headers?.Authorization || '');
+      if (!engSession) {
+        return { statusCode: 401, headers: corsHeaders, body: JSON.stringify({ success: false, error: 'Authentication required' }) };
+      }
+      const isEngAdmin = engSession.role === 'admin' || isMasterAdminEmail(engSession.email);
+      const tradeId = String(body.tradeId || body.id || '').trim();
+      const requestedEmail = normalizePlatformEmail(body.userEmail || body.email || engSession.email);
+      const userEmail = isEngAdmin && requestedEmail ? requestedEmail : engSession.email;
+      const accountNumber = String(body.accountNumber || body.accountId || '').trim();
+      if (!tradeId || !userEmail) {
+        return { statusCode: 400, headers: corsHeaders, body: JSON.stringify({ success: false, error: 'tradeId and userEmail are required' }) };
+      }
+      const idempotencyKey = `${userEmail}:${tradeId}`;
+      if (settledTradeIds.has(idempotencyKey)) {
+        return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ success: true, idempotent: true, message: 'Trade already settled' }) };
+      }
+      const sym = String(body.symbol || 'EURUSD').trim().toUpperCase();
+      const side = body.side === 'SELL' ? 'SELL' : 'BUY';
+      const lots = Math.max(0.01, Number(body.lots || body.lotSize || 0.01));
+      const openPrice = Number(body.openPrice || 0);
+      const closePrice = Number(body.closePrice ?? openPrice);
+      if (!Number.isFinite(openPrice) || openPrice <= 0 || !Number.isFinite(closePrice) || closePrice <= 0) {
+        return { statusCode: 400, headers: corsHeaders, body: JSON.stringify({ success: false, error: 'Valid positive openPrice and closePrice are required' }) };
+      }
+      const swap = Number(body.swap || 0);
+      const commission = Number(body.commission || 0);
+      let clampedPnl = Number((calcPnl(sym, side, openPrice, closePrice, lots) + swap + commission).toFixed(2));
+      try {
+        const finRes = await fetch(
+          `${sbUrl}/rest/v1/vtm_user_finances?user_email=eq.${encodeURIComponent(userEmail)}&select=*&order=last_updated.desc`,
+          { headers: buildSupabaseHeaders(sbKey) }
+        );
+        const rows = finRes.ok ? await finRes.json() : [];
+        let previousBalance = 0;
+        let newBalance = 0;
+        if (Array.isArray(rows) && rows.length > 0) {
+          const row = rows[0];
+          const accounts = Array.isArray(row.accounts) ? row.accounts : [];
+          const matchedTargetAcc = accounts.find(
+            (acc) => acc && (acc.accountNumber === accountNumber || acc.id === accountNumber)
+          );
+          if (!matchedTargetAcc) {
+            return { statusCode: 404, headers: corsHeaders, body: JSON.stringify({ success: false, error: 'Target trading account not found' }) };
+          }
+          if (
+            !isEngAdmin &&
+            String(matchedTargetAcc.type || '').toLowerCase() === 'live' &&
+            Number(matchedTargetAcc.balance || 0) <= 0
+          ) {
+            return { statusCode: 403, headers: corsHeaders, body: JSON.stringify({ success: false, error: 'Cannot settle trades on an unfunded $0.00 Live account.' }) };
+          }
+          settledTradeIds.add(idempotencyKey);
+          const updatedAccounts = accounts.map((acc) => {
+            if (acc.accountNumber === accountNumber || acc.id === accountNumber) {
+              previousBalance = Number(acc.balance || 0);
+              if (clampedPnl < 0 && Math.abs(clampedPnl) > previousBalance) {
+                clampedPnl = -Number(previousBalance.toFixed(2));
+              }
+              newBalance = Math.max(0, Number((previousBalance + clampedPnl).toFixed(2)));
+              return {
+                ...acc,
+                balance: newBalance,
+                equity: newBalance,
+                freeMargin: Math.max(0, Number((newBalance - Number(acc.margin || 0)).toFixed(2))),
+                lastTradeAt: Date.now(),
+                lastActivityAt: Date.now(),
+              };
+            }
+            return acc;
+          });
+          await fetch(`${sbUrl}/rest/v1/vtm_user_finances?user_email=eq.${encodeURIComponent(userEmail)}`, {
+            method: 'PATCH',
+            headers: buildSupabaseHeaders(sbKey, { 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ accounts: updatedAccounts, last_updated: new Date().toISOString() }),
+          });
+        } else {
+          settledTradeIds.add(idempotencyKey);
+        }
+        return {
+          statusCode: 200,
+          headers: corsHeaders,
+          body: JSON.stringify({
+            success: true,
+            tradeId,
+            symbol: sym,
+            side,
+            lots,
+            openPrice,
+            closePrice,
+            realizedPnl: clampedPnl,
+            previousBalance,
+            newBalance,
+          }),
+        };
+      } catch (err) {
+        return { statusCode: 500, headers: corsHeaders, body: JSON.stringify({ success: false, error: err.message || 'Settlement failed' }) };
+      }
+    }
 
     if (rawPath.includes('reconcile-account')) {
       const engSession = verifySessionToken(event.headers?.authorization || event.headers?.Authorization || '');
@@ -2836,9 +3013,36 @@ export async function handler(event) {
         if (!isPlatformAdmin && cleanEmail !== platformSession.email) {
           return { statusCode: 403, headers: corsHeaders, body: JSON.stringify({ ok: false, error: 'Forbidden' }) };
         }
+        const localWebhookLookup = (keys) => {
+          for (const k of keys) {
+            const hit = webhookStore.get(k);
+            if (hit && (hit.confirmed === true || String(hit.status || '').toUpperCase() === 'COMPLETED')) {
+              return hit;
+            }
+          }
+          return null;
+        };
+        const sbFetchPlat = sbUrlDefault && sbKeyDefault
+          ? (pathSuffix, init = {}) =>
+              fetch(`${sbUrlDefault}/rest/v1/${pathSuffix}`, {
+                ...init,
+                headers: buildSupabaseHeaders(sbKeyDefault, init.headers || {}),
+              })
+          : null;
+        const check = await validateAndSanitizeClientFinancialMutation({
+          email: cleanEmail,
+          incomingState: body.finances,
+          existingFinRow: db.financesByEmail[cleanEmail] || null,
+          isSessionAdmin: isPlatformAdmin,
+          sbFetchFn: sbFetchPlat,
+          localWebhookLookup,
+        });
+        if (!check.ok) {
+          return { statusCode: check.statusCode || 403, headers: corsHeaders, body: JSON.stringify({ ok: false, error: check.error }) };
+        }
         db.financesByEmail[cleanEmail] = {
           ...(db.financesByEmail[cleanEmail] || {}),
-          ...body.finances,
+          ...check.sanitizedState,
           lastUpdated: Date.now(),
         };
         saveDb(db);
@@ -2850,8 +3054,39 @@ export async function handler(event) {
         if (!isPlatformAdmin && cleanEmail !== platformSession.email) {
           return { statusCode: 403, headers: corsHeaders, body: JSON.stringify({ ok: false, error: 'Forbidden' }) };
         }
+        let finalStateData = body.data;
+        if (!isPlatformAdmin && String(body.stateKey) === 'STATE_FINANCIALS') {
+          const localWebhookLookup = (keys) => {
+            for (const k of keys) {
+              const hit = webhookStore.get(k);
+              if (hit && (hit.confirmed === true || String(hit.status || '').toUpperCase() === 'COMPLETED')) {
+                return hit;
+              }
+            }
+            return null;
+          };
+          const sbFetchPlat = sbUrlDefault && sbKeyDefault
+            ? (pathSuffix, init = {}) =>
+                fetch(`${sbUrlDefault}/rest/v1/${pathSuffix}`, {
+                  ...init,
+                  headers: buildSupabaseHeaders(sbKeyDefault, init.headers || {}),
+                })
+            : null;
+          const check = await validateAndSanitizeClientFinancialMutation({
+            email: cleanEmail,
+            incomingState: body.data || {},
+            existingFinRow: db.financesByEmail[cleanEmail] || null,
+            isSessionAdmin: false,
+            sbFetchFn: sbFetchPlat,
+            localWebhookLookup,
+          });
+          if (!check.ok) {
+            return { statusCode: check.statusCode || 403, headers: corsHeaders, body: JSON.stringify({ ok: false, error: check.error }) };
+          }
+          finalStateData = check.sanitizedState;
+        }
         if (!db.cloudStates[cleanEmail]) db.cloudStates[cleanEmail] = {};
-        db.cloudStates[cleanEmail][body.stateKey] = body.data;
+        db.cloudStates[cleanEmail][body.stateKey] = finalStateData;
         saveDb(db);
         return { statusCode: 200, headers: corsHeaders, body: JSON.stringify({ ok: true }) };
       }

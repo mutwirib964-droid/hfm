@@ -20,6 +20,9 @@ import {
   getAdminEnvConfig,
   isValidUuid,
   deterministicUuidFromEmail,
+  isValidServerTxReference,
+  verifyPayHeroTransactionWithGateway,
+  validateAndSanitizeClientFinancialMutation,
 } from './server/supabaseProxy.mjs';
 import {
   checkAndEnforceDepositAllowed,
@@ -785,8 +788,36 @@ function payheroStkPlugin() {
     return cachedMerchantLookup.merchantName || fallbackName || 'VTMMARKETS';
   };
 
-  // In-memory store for webhook callbacks received from PayHero
-  const webhookStore = new Map<string, any>();
+  // Shared in-memory store for webhook callbacks received from PayHero
+  const webhookStore: Map<string, any> =
+    ((globalThis as any).__vtmWebhookStore ||= new Map<string, any>());
+  const persistPayheroActivityToSupabase = async (
+    activityType: 'PAYHERO_INIT' | 'PAYHERO_WEBHOOK',
+    userEmail: string,
+    description: string,
+    deviceId: string,
+    metadata: any
+  ) => {
+    try {
+      const sbCfg = getSupabaseServerConfig();
+      if (!sbCfg.isConfigured) return;
+      await fetch(`${sbCfg.url}/rest/v1/user_activities`, {
+        method: 'POST',
+        headers: buildSupabaseHeaders(sbCfg.key, {
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        }),
+        body: JSON.stringify({
+          user_email: userEmail || deviceId || 'payhero_webhook',
+          activity_type: activityType,
+          description,
+          device_id: deviceId || 'payhero',
+          metadata,
+        }),
+        signal: AbortSignal.timeout(2500),
+      });
+    } catch {}
+  };
   const payheroAuditLogs: any[] = [];
   const syncedMarketerWithdrawalIds = new Set<string>();
   const DEFAULT_ONEAPP_WITHDRAWAL_URL = 'https://vtmmarkets.lovable.app/api/public/vtmmarkets/withdrawal';
@@ -1806,6 +1837,10 @@ function payheroStkPlugin() {
         // Register initial pending state waiting for callback under all reference keys
         const pendingRecord = {
           status: 'pending',
+          userEmail: stkSession.email,
+          targetAccount: parsed.targetAccount || 'VTM Wallet',
+          amountKes: amountVal,
+          amountUsd: Number((amountVal / cfg.usdKesRate).toFixed(2)),
           reference: primaryReference,
           payhero_reference: primaryReference,
           CheckoutRequestID: checkoutRequestId || undefined,
@@ -1819,6 +1854,21 @@ function payheroStkPlugin() {
           webhookStore.set(k, pendingRecord);
         }
 
+        // Persist initiation reference mapping in Supabase for end-to-end auditability
+        persistPayheroActivityToSupabase(
+          'PAYHERO_INIT',
+          stkSession.email,
+          `STK Push initiated (${primaryReference})`,
+          primaryReference,
+          {
+            keys: initKeys,
+            payhero_reference: primaryReference,
+            checkout_request_id: checkoutRequestId,
+            external_reference: refVal,
+            record: pendingRecord,
+          }
+        );
+
         // Record in PayHero transaction audit log ledger with primary PayHero reference and separate CheckoutRequestID
         const pendingAuditLog = {
           id: `ph-tx-${nowTs}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1830,7 +1880,7 @@ function payheroStkPlugin() {
           amountKes: amountVal,
           amountUsd: Number((amountVal / cfg.usdKesRate).toFixed(2)),
           phone: phoneVal,
-          userEmail: parsed.userEmail || parsed.email || 'Trader',
+          userEmail: stkSession.email || parsed.userEmail || parsed.email || 'Trader',
           userName: parsed.userName || parsed.name || 'Trader',
           targetAccount: parsed.targetAccount || 'VTM Wallet',
           status: 'PENDING', // strictly PENDING, COMPLETED, or FAILED
@@ -1863,6 +1913,7 @@ function payheroStkPlugin() {
             rawStkStatus !== 'cancelled' &&
             rawStkStatus !== 'canceled' &&
             rawStkStatus !== 'rejected' &&
+            (Boolean(payheroRef) || Boolean(checkoutRequestId)) &&
             (data.success === true ||
               rawStkStatus === 'success' ||
               rawStkStatus === 'pending' ||
@@ -2118,6 +2169,7 @@ function payheroStkPlugin() {
       checkoutId: checkoutRequestId,
       externalReference,
       receiptNumber,
+      amountKes: Number(resp.Amount || resp.amount || p.Amount || p.amount || 0) || 0,
     };
   };
 
@@ -2307,6 +2359,7 @@ function payheroStkPlugin() {
                       success: evalStatus.isSuccess,
                       failed: evalStatus.isFailed,
                       confirmed: evalStatus.isSuccess,
+                      amount: evalStatus.amountKes || cached?.amountKes || 0,
                       reference: resolvedPhRef,
                       payhero_reference: resolvedPhRef,
                       CheckoutRequestID: resolvedCkId || undefined,
@@ -2320,6 +2373,22 @@ function payheroStkPlugin() {
                       data: statusData,
                     };
                     for (const k of searchKeys) webhookStore.set(k, cached);
+                    if (evalStatus.isSuccess) {
+                      persistPayheroActivityToSupabase(
+                        'PAYHERO_WEBHOOK',
+                        statusSession.email,
+                        evalStatus.resultDesc || 'Payment confirmed by PayHero API',
+                        resolvedPhRef || resolvedCkId || resolvedExtRef,
+                        {
+                          keys: Array.from(new Set([...searchKeys, resolvedPhRef, resolvedCkId, resolvedExtRef].filter(Boolean))),
+                          payhero_reference: resolvedPhRef,
+                          checkout_request_id: resolvedCkId,
+                          external_reference: resolvedExtRef,
+                          mpesa_receipt_number: evalStatus.receiptNumber || null,
+                          record: cached,
+                        }
+                      );
+                    }
                     break;
                   }
                 }
@@ -2394,6 +2463,22 @@ function payheroStkPlugin() {
                       data: matched,
                     };
                     for (const k of searchKeys) webhookStore.set(k, cached);
+                    if (evalMatched.isSuccess) {
+                      persistPayheroActivityToSupabase(
+                        'PAYHERO_WEBHOOK',
+                        statusSession.email,
+                        evalMatched.resultDesc || 'Payment confirmed by PayHero API',
+                        resolvedPhRef || resolvedCkId || resolvedExtRef,
+                        {
+                          keys: Array.from(new Set([...searchKeys, resolvedPhRef, resolvedCkId, resolvedExtRef].filter(Boolean))),
+                          payhero_reference: resolvedPhRef,
+                          checkout_request_id: resolvedCkId,
+                          external_reference: resolvedExtRef,
+                          mpesa_receipt_number: evalMatched.receiptNumber || null,
+                          record: cached,
+                        }
+                      );
+                    }
                   }
                 }
               }
@@ -2600,6 +2685,12 @@ function payheroStkPlugin() {
     req.on('end', async () => {
       try {
         const body = JSON.parse(bodyStr || '{}');
+        if (body?.simulated === true || req.headers?.['x-vtm-simulation']) {
+          res.setHeader('Content-Type', 'application/json');
+          res.statusCode = 403;
+          res.end(JSON.stringify({ success: false, error: 'Simulated callbacks are forbidden on live endpoint.' }));
+          return;
+        }
         const resp = body.response || {};
         const evalResult = evaluatePayHeroPayload(body);
 
@@ -2645,7 +2736,36 @@ function payheroStkPlugin() {
           return;
         }
 
+        const cfg = getPayheroConfig();
+        let verifiedGwReceipt = '';
+        let verifiedGwAmountKes = 0;
+        let verifiedGwRef = '';
+
+        // Always verify claimed successful callbacks directly against PayHero v2 API before confirming
+        if (evalResult.isSuccess) {
+          const gwCheck = await verifyPayHeroTransactionWithGateway({
+            candidateKeys,
+            basicAuth: cfg.basicAuth,
+            channelId: cfg.channelId,
+          });
+          if (!gwCheck.verified) {
+            res.setHeader('Content-Type', 'application/json');
+            res.statusCode = 403;
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: gwCheck.reason || 'Unverified PayHero callback rejected.',
+              })
+            );
+            return;
+          }
+          verifiedGwReceipt = gwCheck.receiptNumber || '';
+          verifiedGwAmountKes = Number(gwCheck.amountKes || 0);
+          verifiedGwRef = gwCheck.payheroReference || '';
+        }
+
         const resolvedPayheroRef =
+          verifiedGwRef ||
           evalResult.payheroReference ||
           existingRecord?.payhero_reference ||
           existingRecord?.reference ||
@@ -2661,19 +2781,8 @@ function payheroStkPlugin() {
           existingRecord?.external_reference ||
           '';
         const receiptNumber = evalResult.isSuccess
-          ? evalResult.receiptNumber || existingRecord?.MpesaReceiptNumber || null
+          ? verifiedGwReceipt || evalResult.receiptNumber || existingRecord?.MpesaReceiptNumber || null
           : null;
-
-        console.log('[PayHero Callback Diagnostic] Specific result code:', evalResult.resultCode, {
-          rawStatus: evalResult.rawStatus,
-          payheroReference: resolvedPayheroRef,
-          checkoutRequestId: resolvedCheckoutRequestId,
-          externalReference: resolvedExternalRef,
-          mpesaReceiptNumber: receiptNumber,
-          isSuccess: evalResult.isSuccess,
-          isFailed: evalResult.isFailed,
-          resultDesc: evalResult.resultDesc,
-        });
 
         const normalizedStatus: 'COMPLETED' | 'FAILED' | 'PENDING' = evalResult.isSuccess
           ? 'COMPLETED'
@@ -2689,6 +2798,7 @@ function payheroStkPlugin() {
           failed: evalResult.isFailed,
           confirmed: evalResult.isSuccess,
           pending: evalResult.isPending,
+          amount: verifiedGwAmountKes > 0 ? verifiedGwAmountKes : Number(body.amount || resp.Amount || existingRecord?.amountKes || 0),
           reference: resolvedPayheroRef,
           payhero_reference: resolvedPayheroRef,
           CheckoutRequestID: resolvedCheckoutRequestId || undefined,
@@ -2722,8 +2832,22 @@ function payheroStkPlugin() {
           webhookStore.set(k, enrichedRecord);
         }
 
+        persistPayheroActivityToSupabase(
+          'PAYHERO_WEBHOOK',
+          existingRecord?.userEmail || resolvedExternalRef || resolvedPayheroRef || 'payhero_webhook',
+          evalResult.resultDesc,
+          resolvedPayheroRef || resolvedCheckoutRequestId || resolvedExternalRef,
+          {
+            keys: keysToStore,
+            payhero_reference: resolvedPayheroRef,
+            checkout_request_id: resolvedCheckoutRequestId,
+            external_reference: resolvedExternalRef,
+            mpesa_receipt_number: receiptNumber,
+            record: enrichedRecord,
+          }
+        );
+
         // Update or insert into payheroAuditLogs for Admin auditing
-        const cfg = getPayheroConfig();
         const logIdx = payheroAuditLogs.findIndex((l) =>
           keysToStore.some(
             (k) =>
@@ -3310,13 +3434,16 @@ function serverAccountingEnginePlugin() {
       const lots = Math.max(0.01, Number(body.lots || body.lotSize || 0.01));
       const openPrice = Number(body.openPrice || 0);
       const closePrice = Number(body.closePrice ?? openPrice);
+      if (!Number.isFinite(openPrice) || openPrice <= 0 || !Number.isFinite(closePrice) || closePrice <= 0) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ success: false, error: 'Valid positive openPrice and closePrice are required' }));
+        return;
+      }
       const swap = Number(body.swap || 0);
       const commission = Number(body.commission || 0);
       const rawPnl = Number(
         (calculateExactPnLServer(symbol, side, openPrice, closePrice, lots) + swap + commission).toFixed(2)
       );
-
-      settledTradeIds.add(idempotencyKey);
 
       try {
         const finRes = await fetch(
@@ -3333,6 +3460,31 @@ function serverAccountingEnginePlugin() {
         if (Array.isArray(rows) && rows.length > 0) {
           const row = rows[0];
           const accounts = Array.isArray(row.accounts) ? row.accounts : [];
+          const matchedTargetAcc = accounts.find(
+            (acc: any) => acc && (acc.accountNumber === accountNumber || acc.id === accountNumber)
+          );
+          if (!matchedTargetAcc) {
+            res.statusCode = 404;
+            res.end(JSON.stringify({ success: false, error: 'Target trading account not found' }));
+            return;
+          }
+          if (
+            !isEngAdmin &&
+            String(matchedTargetAcc.type || '').toLowerCase() === 'live' &&
+            Number(matchedTargetAcc.balance || 0) <= 0
+          ) {
+            res.statusCode = 403;
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: 'Cannot settle trades on an unfunded $0.00 Live account.',
+              })
+            );
+            return;
+          }
+
+          settledTradeIds.add(idempotencyKey);
+
           const updatedAccounts = accounts.map((acc: any) => {
             if (acc.accountNumber === accountNumber || acc.id === accountNumber) {
               previousBalance = Number(acc.balance || 0);
@@ -3365,6 +3517,8 @@ function serverAccountingEnginePlugin() {
               }),
             }
           );
+        } else {
+          settledTradeIds.add(idempotencyKey);
         }
 
         res.statusCode = 200;
@@ -3919,7 +4073,7 @@ export default defineConfig(() => {
           req.on('data', (chunk: any) => {
             body += chunk.toString();
           });
-          req.on('end', () => {
+          req.on('end', async () => {
             try {
               const payload = JSON.parse(body || '{}');
               const action = payload.action;
@@ -4122,9 +4276,41 @@ export default defineConfig(() => {
                   res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
                   return;
                 }
+                const sharedWebhookStore: Map<string, any> =
+                  ((globalThis as any).__vtmWebhookStore ||= new Map<string, any>());
+                const localWebhookLookup = (keys: string[]) => {
+                  for (const k of keys) {
+                    const hit = sharedWebhookStore.get(k);
+                    if (hit && (hit.confirmed === true || String(hit.status || '').toUpperCase() === 'COMPLETED')) {
+                      return hit;
+                    }
+                  }
+                  return null;
+                };
+                const sbCfgPlat = getSupabaseServerConfig();
+                const sbFetchPlat = sbCfgPlat.isConfigured
+                  ? (pathSuffix: string, init: any = {}) =>
+                      fetch(`${sbCfgPlat.url}/rest/v1/${pathSuffix}`, {
+                        ...init,
+                        headers: buildSupabaseHeaders(sbCfgPlat.key, init.headers || {}),
+                      })
+                  : null;
+                const check = await validateAndSanitizeClientFinancialMutation({
+                  email: cleanEmail,
+                  incomingState: payload.finances,
+                  existingFinRow: db.financesByEmail[cleanEmail] || null,
+                  isSessionAdmin,
+                  sbFetchFn: sbFetchPlat,
+                  localWebhookLookup,
+                });
+                if (!check.ok) {
+                  res.statusCode = check.statusCode || 403;
+                  res.end(JSON.stringify({ ok: false, error: check.error }));
+                  return;
+                }
                 db.financesByEmail[cleanEmail] = {
                   ...(db.financesByEmail[cleanEmail] || {}),
-                  ...payload.finances,
+                  ...check.sanitizedState,
                   lastUpdated: Date.now(),
                 };
                 saveDb(db);
@@ -4140,10 +4326,46 @@ export default defineConfig(() => {
                   res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
                   return;
                 }
+                let finalStateData = payload.data;
+                if (!isSessionAdmin && String(payload.stateKey) === 'STATE_FINANCIALS') {
+                  const sharedWebhookStore: Map<string, any> =
+                    ((globalThis as any).__vtmWebhookStore ||= new Map<string, any>());
+                  const localWebhookLookup = (keys: string[]) => {
+                    for (const k of keys) {
+                      const hit = sharedWebhookStore.get(k);
+                      if (hit && (hit.confirmed === true || String(hit.status || '').toUpperCase() === 'COMPLETED')) {
+                        return hit;
+                      }
+                    }
+                    return null;
+                  };
+                  const sbCfgPlat = getSupabaseServerConfig();
+                  const sbFetchPlat = sbCfgPlat.isConfigured
+                    ? (pathSuffix: string, init: any = {}) =>
+                        fetch(`${sbCfgPlat.url}/rest/v1/${pathSuffix}`, {
+                          ...init,
+                          headers: buildSupabaseHeaders(sbCfgPlat.key, init.headers || {}),
+                        })
+                    : null;
+                  const check = await validateAndSanitizeClientFinancialMutation({
+                    email: cleanEmail,
+                    incomingState: payload.data || {},
+                    existingFinRow: db.financesByEmail[cleanEmail] || null,
+                    isSessionAdmin: false,
+                    sbFetchFn: sbFetchPlat,
+                    localWebhookLookup,
+                  });
+                  if (!check.ok) {
+                    res.statusCode = check.statusCode || 403;
+                    res.end(JSON.stringify({ ok: false, error: check.error }));
+                    return;
+                  }
+                  finalStateData = check.sanitizedState;
+                }
                 if (!db.cloudStates[cleanEmail]) {
                   db.cloudStates[cleanEmail] = {};
                 }
-                db.cloudStates[cleanEmail][payload.stateKey] = payload.data;
+                db.cloudStates[cleanEmail][payload.stateKey] = finalStateData;
                 saveDb(db);
                 res.statusCode = 200;
                 res.end(JSON.stringify({ ok: true }));

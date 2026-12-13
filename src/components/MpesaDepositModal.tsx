@@ -352,8 +352,13 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
         });
         if (!isPollingRef.current || activeDepositResolvedRef.current) return;
 
-        // 1. Success confirmation from PayHero (validated actual payment result)
-        if (res.confirmed) {
+        // 1. Success confirmation from PayHero (validated actual payment result + gateway reference proof)
+        const confirmedPrimaryRef = String(res.payheroReference || res.reference || '').trim();
+        const hasGatewayProof =
+          confirmedPrimaryRef.length >= 5 &&
+          (res.source === 'payhero_api_or_webhook' ||
+            Boolean(res.mpesaReceiptNumber || res.checkoutRequestId || res.payheroReference));
+        if (res.confirmed && hasGatewayProof) {
           isPollingRef.current = false;
           activeDepositResolvedRef.current = true;
           clearInterval(pollTimer);

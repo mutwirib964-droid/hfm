@@ -231,6 +231,620 @@ export function signSessionToken(user) {
   return `${payloadB64}.${sigB64}`;
 }
 
+export function isValidServerTxReference(ref) {
+  if (!ref || typeof ref !== 'string') return false;
+  const trimmed = ref.trim();
+  if (trimmed.length < 5) return false;
+  if (/^(n\/?a|null|undefined|none|pending|test|fake|sim|mock)$/i.test(trimmed)) return false;
+  return true;
+}
+
+export function normalizePayHeroBasicAuth(rawKey) {
+  const clean = String(rawKey || '').trim();
+  if (!clean) return '';
+  return clean.startsWith('Basic ') ? clean : `Basic ${clean}`;
+}
+
+export function evaluatePayHeroApiResponse(payload) {
+  const p = payload || {};
+  const resp = p.response || p.data?.response || p.data || {};
+  const statusCandidates = [
+    resp.Status,
+    resp.status,
+    resp.state,
+    typeof p.status === 'string' ? p.status : '',
+    typeof p.result === 'string' ? p.result : '',
+    typeof p.state === 'string' ? p.state : '',
+  ];
+  const rawStatus = (statusCandidates.find((s) => typeof s === 'string' && s.trim() !== '') || '').trim().toLowerCase();
+  const rawCode =
+    resp.ResultCode ??
+    resp.result_code ??
+    resp.resultCode ??
+    p.ResultCode ??
+    p.result_code ??
+    p.resultCode ??
+    p.error_code ??
+    null;
+  const resultCode =
+    rawCode !== undefined && rawCode !== null && String(rawCode).trim() !== '' && String(rawCode).trim() !== 'null'
+      ? String(rawCode).trim()
+      : '';
+  const hasNumericCode = resultCode !== '' && !Number.isNaN(Number(resultCode));
+  const numCode = hasNumericCode ? Number(resultCode) : NaN;
+  const rawDesc = String(
+    resp.ResultDesc ||
+      resp.result_desc ||
+      resp.resultDesc ||
+      resp.error_message ||
+      p.ResultDesc ||
+      p.result_desc ||
+      p.resultDesc ||
+      p.error_message ||
+      p.response_description ||
+      p.reason ||
+      p.message ||
+      ''
+  ).trim();
+  const isQueuedOrPending =
+    rawStatus === 'queued' ||
+    rawStatus === 'pending' ||
+    rawStatus === 'processing' ||
+    rawStatus === 'initiated' ||
+    rawStatus === 'waiting' ||
+    rawStatus === 'ongoing';
+  const isFailed =
+    rawStatus === 'failed' ||
+    rawStatus === 'cancelled' ||
+    rawStatus === 'canceled' ||
+    rawStatus === 'rejected' ||
+    rawStatus === 'user_cancelled' ||
+    rawStatus === 'aborted' ||
+    rawStatus === 'expired' ||
+    rawStatus === 'timeout' ||
+    p.failed === true ||
+    p.status === false ||
+    (hasNumericCode && numCode !== 0) ||
+    /cancel|insufficient|failed|expired|timeout|wrong\s*pin|invalid|unable\s*to\s*lock/i.test(rawDesc);
+  const isSuccess =
+    !isFailed &&
+    !isQueuedOrPending &&
+    (rawStatus === 'success' ||
+      rawStatus === 'completed' ||
+      rawStatus === 'paid' ||
+      rawStatus === 'settled' ||
+      (hasNumericCode && numCode === 0) ||
+      p.confirmed === true);
+
+  return {
+    isSuccess,
+    isFailed,
+    rawStatus,
+    resultCode,
+    payheroReference: String(
+      p.payhero_reference ||
+        p.payheroReference ||
+        p.reference ||
+        resp.reference ||
+        p.transaction_reference ||
+        resp.transaction_reference ||
+        ''
+    ).trim(),
+    checkoutRequestId: String(
+      resp.CheckoutRequestID ||
+        resp.checkout_request_id ||
+        p.CheckoutRequestID ||
+        p.checkout_request_id ||
+        p.checkoutRequestId ||
+        p.checkout_id ||
+        ''
+    ).trim(),
+    externalReference: String(
+      resp.ExternalReference ||
+        resp.external_reference ||
+        p.external_reference ||
+        p.ExternalReference ||
+        p.externalReference ||
+        p.account_reference ||
+        ''
+    ).trim(),
+    receiptNumber: String(
+      resp.MpesaReceiptNumber ||
+        resp.mpesa_receipt_number ||
+        p.MpesaReceiptNumber ||
+        p.mpesa_receipt_number ||
+        p.mpesaReceiptNumber ||
+        p.provider_reference ||
+        resp.provider_reference ||
+        ''
+    ).trim(),
+    amountKes: Number(p.amount ?? resp.Amount ?? resp.amount ?? 0) || 0,
+  };
+}
+
+export async function verifyPayHeroTransactionWithGateway({
+  candidateKeys = [],
+  basicAuth = '',
+  channelId = 0,
+} = {}) {
+  const cleanKeys = Array.from(
+    new Set(
+      (Array.isArray(candidateKeys) ? candidateKeys : [])
+        .map((k) => String(k || '').trim())
+        .filter((k) => isValidServerTxReference(k))
+    )
+  );
+  if (cleanKeys.length === 0) {
+    return { verified: false, reason: 'Missing PayHero transaction reference' };
+  }
+
+  const rawAuth =
+    basicAuth ||
+    process.env.PAYHERO_BASIC_AUTH ||
+    process.env.VITE_PAYHERO_BASIC_AUTH ||
+    process.env.PAYHERO_API_KEY ||
+    process.env.VITE_PAYHERO_API_KEY ||
+    '';
+  const authHeader = normalizePayHeroBasicAuth(rawAuth);
+  if (!authHeader || authHeader === 'Basic ' || authHeader === 'Basic Og==') {
+    return { verified: false, reason: 'PayHero gateway credentials not configured' };
+  }
+  const chId = Number(channelId || process.env.PAYHERO_CHANNEL_ID || process.env.VITE_PAYHERO_CHANNEL_ID || 0);
+
+  for (const refKey of cleanKeys) {
+    try {
+      const statusRes = await fetch(
+        `https://backend.payhero.co.ke/api/v2/transaction-status?reference=${encodeURIComponent(refKey)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+          signal: AbortSignal.timeout(3500),
+        }
+      );
+      if (statusRes.ok) {
+        const statusData = await statusRes.json().catch(() => null);
+        const evalRes = evaluatePayHeroApiResponse(statusData);
+        if (evalRes.isSuccess) {
+          return {
+            verified: true,
+            amountKes: evalRes.amountKes,
+            receiptNumber: evalRes.receiptNumber,
+            payheroReference: evalRes.payheroReference || refKey,
+            checkoutRequestId: evalRes.checkoutRequestId,
+            externalReference: evalRes.externalReference,
+            raw: statusData,
+          };
+        }
+        if (evalRes.isFailed) {
+          return { verified: false, reason: `PayHero reported status '${evalRes.rawStatus || 'failed'}'` };
+        }
+      }
+    } catch {}
+  }
+
+  if (chId > 0) {
+    try {
+      const listRes = await fetch(
+        `https://backend.payhero.co.ke/api/v2/transactions?channel_id=${chId}&per=25`,
+        {
+          method: 'GET',
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+          signal: AbortSignal.timeout(3500),
+        }
+      );
+      if (listRes.ok) {
+        const listData = await listRes.json().catch(() => null);
+        const rows = Array.isArray(listData?.transactions)
+          ? listData.transactions
+          : Array.isArray(listData?.data)
+          ? listData.data
+          : [];
+        const matched = rows.find((t) =>
+          cleanKeys.some(
+            (k) =>
+              t?.reference === k ||
+              t?.transaction_reference === k ||
+              t?.external_reference === k ||
+              t?.checkout_request_id === k ||
+              t?.CheckoutRequestID === k ||
+              t?.provider_reference === k
+          )
+        );
+        if (matched) {
+          const evalMatched = evaluatePayHeroApiResponse(matched);
+          if (evalMatched.isSuccess) {
+            return {
+              verified: true,
+              amountKes: evalMatched.amountKes || Number(matched.amount || 0),
+              receiptNumber: evalMatched.receiptNumber,
+              payheroReference: evalMatched.payheroReference || matched.reference || cleanKeys[0],
+              checkoutRequestId: evalMatched.checkoutRequestId,
+              externalReference: evalMatched.externalReference,
+              raw: matched,
+            };
+          }
+          if (evalMatched.isFailed) {
+            return { verified: false, reason: 'PayHero transaction failed or was cancelled' };
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return { verified: false, reason: 'Payment not confirmed by PayHero' };
+}
+
+function collectTxKeys(tx) {
+  if (!tx || typeof tx !== 'object') return [];
+  return Array.from(
+    new Set(
+      [
+        tx.id,
+        tx.payheroReference,
+        tx.reference,
+        tx.checkoutRequestId,
+        tx.externalReference,
+        tx.mpesaReceiptNumber,
+      ]
+        .filter(Boolean)
+        .map((k) => String(k).trim())
+    )
+  );
+}
+
+export async function validateAndSanitizeClientFinancialMutation({
+  email = '',
+  incomingState = {},
+  existingFinRow = null,
+  isSessionAdmin = false,
+  sbFetchFn = null,
+  localWebhookLookup = null,
+} = {}) {
+  if (isSessionAdmin) {
+    return { ok: true, sanitizedState: incomingState };
+  }
+
+  const cleanEmail = normalizePlatformEmail(email);
+  let resolvedExistingFinRow = existingFinRow;
+  if (!resolvedExistingFinRow && sbFetchFn && cleanEmail) {
+    try {
+      const finRes = await sbFetchFn(
+        `vtm_user_finances?user_email=ilike.${encodeURIComponent(cleanEmail)}&limit=1`,
+        { method: 'GET', signal: AbortSignal.timeout(3000) }
+      );
+      if (finRes.ok) {
+        const rows = await finRes.json().catch(() => []);
+        if (Array.isArray(rows) && rows.length > 0) {
+          resolvedExistingFinRow = rows[0];
+        }
+      }
+    } catch {}
+  }
+
+  const existingWallet = Math.max(
+    0,
+    Number(resolvedExistingFinRow?.wallet_balance ?? resolvedExistingFinRow?.walletBalance ?? 0) || 0
+  );
+  const existingAccounts = Array.isArray(resolvedExistingFinRow?.accounts) ? resolvedExistingFinRow.accounts : [];
+  const existingLiveAccounts = existingAccounts.filter(
+    (a) => a && String(a.type || '').toLowerCase() === 'live'
+  );
+  const existingLiveMap = new Map(
+    existingLiveAccounts.map((a) => [String(a.accountNumber || a.id), a])
+  );
+  const existingLiveTotal = Number(
+    existingLiveAccounts.reduce((s, a) => s + Math.max(0, Number(a.balance || 0)), 0).toFixed(2)
+  );
+  const existingTotalReal = Number((existingWallet + existingLiveTotal).toFixed(2));
+  const existingTxs = Array.isArray(resolvedExistingFinRow?.transactions) ? resolvedExistingFinRow.transactions : [];
+
+  const existingCompletedDepositKeys = new Set();
+  const existingTxByKey = new Map();
+  for (const etx of existingTxs) {
+    if (!etx || typeof etx !== 'object') continue;
+    const keys = collectTxKeys(etx);
+    for (const k of keys) {
+      existingTxByKey.set(k, etx);
+      if (etx.type === 'DEPOSIT' && String(etx.status || '').toUpperCase() === 'COMPLETED') {
+        existingCompletedDepositKeys.add(k);
+      }
+    }
+  }
+
+  const usdKesRate = Number(process.env.USD_KES_RATE || process.env.VITE_USD_KES_RATE || 129.56) || 129.56;
+  const incomingTxs = Array.isArray(incomingState?.transactions) ? incomingState.transactions : [];
+  let verifiedNewDepositCreditUsd = 0;
+  let refundedWithdrawalCreditUsd = 0;
+
+  let cachedWebhookActs = null;
+  const checkServerWebhookConfirmed = async (keys) => {
+    if (localWebhookLookup) {
+      const localHit = localWebhookLookup(keys);
+      if (localHit && (localHit.confirmed === true || String(localHit.status || '').toUpperCase() === 'COMPLETED')) {
+        return { verified: true, amountKes: Number(localHit.amount || 0) };
+      }
+    }
+    if (sbFetchFn && cachedWebhookActs === null) {
+      try {
+        const res = await sbFetchFn(
+          'user_activities?activity_type=eq.PAYHERO_WEBHOOK&order=created_at.desc&limit=50',
+          { method: 'GET', signal: AbortSignal.timeout(3000) }
+        );
+        cachedWebhookActs = res.ok ? await res.json().catch(() => []) : [];
+      } catch {
+        cachedWebhookActs = [];
+      }
+    }
+    if (Array.isArray(cachedWebhookActs)) {
+      const match = cachedWebhookActs.find((act) => {
+        const rec = act?.metadata?.record || {};
+        if (rec.confirmed !== true && String(rec.status || '').toLowerCase() !== 'completed') return false;
+        const rowKeys = Array.isArray(act?.metadata?.keys) ? act.metadata.keys.map(String) : [];
+        return keys.some(
+          (k) =>
+            rowKeys.includes(k) ||
+            act?.device_id === k ||
+            act?.metadata?.payhero_reference === k ||
+            act?.metadata?.checkout_request_id === k ||
+            act?.metadata?.external_reference === k ||
+            rec.payhero_reference === k ||
+            rec.checkout_request_id === k ||
+            rec.external_reference === k ||
+            rec.reference === k
+        );
+      });
+      if (match) {
+        const rec = match.metadata?.record || {};
+        return { verified: true, amountKes: Number(rec.amount || rec.response?.Amount || 0) };
+      }
+    }
+    return verifyPayHeroTransactionWithGateway({ candidateKeys: keys });
+  };
+
+  const sanitizedTxs = [];
+  let hasNewPendingOrCompletedWithdrawal = false;
+  let newWithdrawalsTotal = 0;
+
+  for (const tx of incomingTxs) {
+    if (!tx || typeof tx !== 'object') continue;
+    const txType = String(tx.type || '').toUpperCase();
+    const txStatus = String(tx.status || '').toUpperCase();
+    const primaryRef = String(tx.payheroReference || tx.reference || '').trim();
+    const txKeys = collectTxKeys(tx);
+    const existingMatch = txKeys.map((k) => existingTxByKey.get(k)).find(Boolean);
+
+    if (txType === 'WITHDRAWAL') {
+      if (!isValidServerTxReference(primaryRef)) {
+        if (txStatus !== 'FAILED') {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: 'Every withdrawal transaction requires a valid non-empty reference.',
+          };
+        }
+        sanitizedTxs.push({
+          ...tx,
+          reference: '',
+          status: 'FAILED',
+          details: 'Blocked: Missing withdrawal reference',
+        });
+        continue;
+      }
+
+      const amt = Math.abs(Number(tx.amount || 0));
+      if (
+        existingMatch &&
+        existingMatch.type === 'WITHDRAWAL' &&
+        String(existingMatch.status || '').toUpperCase() === 'PENDING' &&
+        txStatus === 'FAILED'
+      ) {
+        refundedWithdrawalCreditUsd = Number((refundedWithdrawalCreditUsd + amt).toFixed(2));
+      } else if (!existingMatch && txStatus !== 'FAILED') {
+        hasNewPendingOrCompletedWithdrawal = true;
+        newWithdrawalsTotal = Number((newWithdrawalsTotal + amt).toFixed(2));
+      }
+      sanitizedTxs.push(tx);
+      continue;
+    }
+
+    if (txType === 'DEPOSIT' && txStatus === 'COMPLETED') {
+      const alreadyCompletedOnServer = txKeys.some((k) => existingCompletedDepositKeys.has(k));
+      if (alreadyCompletedOnServer && existingMatch) {
+        const existingAmt = Math.abs(Number(existingMatch.amount || 0));
+        const incomingAmt = Math.abs(Number(tx.amount || 0));
+        if (incomingAmt <= existingAmt + 0.01) {
+          sanitizedTxs.push(tx);
+          continue;
+        }
+      }
+
+      const methodStr = String(tx.method || '').trim();
+      const amt = Math.abs(Number(tx.amount || 0));
+
+      if (/^Instant Deposit$/i.test(methodStr)) {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: 'Unverified deposit method rejected.',
+        };
+      }
+      if (
+        /direct account adjustment|direct account deposit|institutional direct deposit|\badmin\b/i.test(methodStr) ||
+        /^(DB-ADJ-|DB-DEP-|ADM-DEP-)/i.test(primaryRef)
+      ) {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: 'Administrator authorization required for direct deposit adjustments.',
+        };
+      }
+      if (/crypto|btc|eth|usdt|trc20|erc20|bep20|card/i.test(methodStr)) {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: 'Crypto and card deposits require administrative verification before completion.',
+        };
+      }
+
+      if (/referral/i.test(methodStr) && /^REF-CLAIM-/i.test(primaryRef)) {
+        if (amt < 20) {
+          return { ok: false, statusCode: 400, error: 'Minimum referral claim is $20.00.' };
+        }
+        let claimVerified = false;
+        if (sbFetchFn) {
+          try {
+            const claimRes = await sbFetchFn(
+              `vtm_referral_claims?referrer_email=ilike.${encodeURIComponent(cleanEmail)}&wallet_tx_reference=eq.${encodeURIComponent(primaryRef)}&limit=1`,
+              { method: 'GET', signal: AbortSignal.timeout(3000) }
+            );
+            if (claimRes.ok) {
+              const claimRows = await claimRes.json().catch(() => []);
+              if (Array.isArray(claimRows) && claimRows.length > 0 && Number(claimRows[0].amount_usd || 0) >= amt - 0.05) {
+                claimVerified = true;
+              }
+            }
+          } catch {}
+        }
+        if (!claimVerified) {
+          return {
+            ok: false,
+            statusCode: 403,
+            error: 'Referral commission claim must be backed by verified referral records.',
+          };
+        }
+        verifiedNewDepositCreditUsd = Number((verifiedNewDepositCreditUsd + amt).toFixed(2));
+        sanitizedTxs.push(tx);
+        continue;
+      }
+
+      // PayHero M-PESA Deposit verification
+      if (!isValidServerTxReference(primaryRef)) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: 'Deposit requires a valid PayHero reference.',
+        };
+      }
+      const proofKeys = Array.from(
+        new Set(
+          [tx.payheroReference, tx.mpesaReceiptNumber, tx.reference, tx.checkoutRequestId, tx.externalReference]
+            .filter(Boolean)
+            .map((k) => String(k).trim())
+        )
+      );
+      const gwCheck = await checkServerWebhookConfirmed(proofKeys);
+      if (!gwCheck.verified) {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: gwCheck.reason || 'Deposit could not be verified with PayHero.',
+        };
+      }
+      const maxUsdFromKes =
+        gwCheck.amountKes > 0 ? Number((gwCheck.amountKes / usdKesRate + 1.5).toFixed(2)) : amt;
+      const creditedUsd = Number(Math.min(amt, maxUsdFromKes).toFixed(2));
+      verifiedNewDepositCreditUsd = Number((verifiedNewDepositCreditUsd + creditedUsd).toFixed(2));
+      sanitizedTxs.push(tx);
+      continue;
+    }
+
+    sanitizedTxs.push(tx);
+  }
+
+  if (hasNewPendingOrCompletedWithdrawal && newWithdrawalsTotal > existingTotalReal + verifiedNewDepositCreditUsd + 0.05) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Withdrawal exceeds verified account balance.',
+    };
+  }
+
+  let incomingWallet = Math.max(
+    0,
+    Number(incomingState?.wallet_balance ?? incomingState?.walletBalance ?? 0) || 0
+  );
+  const incomingAccounts = Array.isArray(incomingState?.accounts) ? incomingState.accounts : [];
+
+  // Strict $0 invariant: if server has $0 real money and no verified new deposit credit, no real balance can exist
+  if (existingTotalReal <= 0 && verifiedNewDepositCreditUsd <= 0) {
+    incomingWallet = 0;
+    const clampedAccounts = incomingAccounts.map((acc) => {
+      if (!acc || String(acc.type || '').toLowerCase() === 'demo') return acc;
+      return {
+        ...acc,
+        balance: 0,
+        equity: 0,
+        margin: 0,
+        freeMargin: 0,
+      };
+    });
+    const nextState = { ...incomingState, transactions: sanitizedTxs, accounts: clampedAccounts };
+    if ('wallet_balance' in nextState) nextState.wallet_balance = 0;
+    if ('walletBalance' in nextState) nextState.walletBalance = 0;
+    return { ok: true, sanitizedState: nextState };
+  }
+
+  // Conservation check when existingTotalReal > 0 or verifiedNewDepositCreditUsd > 0:
+  // A $0 or newly created Live account can ONLY receive funds from verified deposits or existing funded wallet/Live accounts.
+  const walletIncrease = Math.max(0, Number((incomingWallet - existingWallet).toFixed(2)));
+  const walletOutflow = Math.max(0, Number((existingWallet - incomingWallet).toFixed(2)));
+  let unfundedLiveIncrease = 0;
+  let fundedLiveOutflows = 0;
+
+  const validatedAccounts = incomingAccounts.map((acc) => {
+    if (!acc || String(acc.type || '').toLowerCase() !== 'live') return acc;
+    const accKey = String(acc.accountNumber || acc.id);
+    const prevAcc = existingLiveMap.get(accKey);
+    const prevBal = prevAcc ? Math.max(0, Number(prevAcc.balance || 0)) : 0;
+    const newBal = Math.max(0, Number(acc.balance || 0));
+
+    // Block accidental Demo Reset ($100,000) overwrites onto Live accounts unless backed by massive deposit
+    if (prevBal < 50000 && newBal === 100000 && verifiedNewDepositCreditUsd < 50000 && walletOutflow < 50000) {
+      return {
+        ...acc,
+        balance: prevBal,
+        equity: prevAcc ? Number(prevAcc.equity ?? prevBal) : prevBal,
+        freeMargin: prevAcc ? Number(prevAcc.freeMargin ?? prevBal) : prevBal,
+      };
+    }
+
+    if (prevBal <= 0 && newBal > 0) {
+      unfundedLiveIncrease = Number((unfundedLiveIncrease + newBal).toFixed(2));
+    } else if (prevBal > 0 && newBal < prevBal) {
+      fundedLiveOutflows = Number((fundedLiveOutflows + (prevBal - newBal)).toFixed(2));
+    }
+    return acc;
+  });
+
+  const nonTradingIncrease = Number((walletIncrease + unfundedLiveIncrease).toFixed(2));
+  const allowableIncreaseBudget = Number(
+    (
+      verifiedNewDepositCreditUsd +
+      refundedWithdrawalCreditUsd +
+      walletOutflow +
+      fundedLiveOutflows +
+      0.5
+    ).toFixed(2)
+  );
+
+  if (nonTradingIncrease > allowableIncreaseBudget) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Financial update rejected: unverified balance increase detected.',
+    };
+  }
+
+  const nextState = {
+    ...incomingState,
+    transactions: sanitizedTxs,
+    accounts: validatedAccounts,
+  };
+  if ('wallet_balance' in nextState) nextState.wallet_balance = Number(incomingWallet.toFixed(2));
+  if ('walletBalance' in nextState) nextState.walletBalance = Number(incomingWallet.toFixed(2));
+  return { ok: true, sanitizedState: nextState };
+}
+
 export function verifySessionToken(authHeaderOrToken) {
   if (!authHeaderOrToken || typeof authHeaderOrToken !== 'string') return null;
   let token = authHeaderOrToken.trim();
@@ -1159,20 +1773,44 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
           params.delete('user_key');
           params.set('or', safeOrFilter);
         }
-        if (restMethod === 'POST') {
-          forwardBody = enforceBodyOwnership(forwardBody, (row) => {
-            row.user_email = cleanSessionEmail;
-            if (!row.user_key || (row.user_key !== cleanUid && row.user_key !== cleanSessionEmail)) {
-              row.user_key = cleanUid || cleanSessionEmail;
+        if (restMethod === 'POST' || restMethod === 'PATCH') {
+          let existingRow = null;
+          try {
+            const exRes = await sbFetch(
+              `vtm_user_finances?or=${encodeURIComponent(safeOrFilter)}&select=user_key,wallet_balance,accounts,transactions,last_updated&order=last_updated.desc&limit=1`,
+              { method: 'GET', signal: AbortSignal.timeout(4000) }
+            );
+            if (exRes.ok) {
+              const exRows = await exRes.json().catch(() => []);
+              if (Array.isArray(exRows) && exRows.length > 0) existingRow = exRows[0];
             }
-            return row;
-          });
-        } else if (restMethod === 'PATCH') {
-          forwardBody = enforceBodyOwnership(forwardBody, (row) => {
-            row.user_email = cleanSessionEmail;
-            delete row.user_key; // Never mutate PK user_key across multi-row PATCH (prevents 23505 vtm_user_finances_pkey)
-            return row;
-          });
+          } catch {}
+
+          const rowsToValidate = Array.isArray(forwardBody) ? forwardBody : [forwardBody];
+          const validatedRows = [];
+          for (const rawRow of rowsToValidate) {
+            if (!rawRow || typeof rawRow !== 'object') continue;
+            const check = await validateAndSanitizeClientFinancialMutation({
+              email: cleanSessionEmail,
+              incomingState: rawRow,
+              existingFinRow: existingRow,
+              isSessionAdmin: false,
+              sbFetchFn: sbFetch,
+            });
+            if (!check.ok) {
+              return { statusCode: check.statusCode || 403, payload: { ok: false, error: check.error } };
+            }
+            const cleanRow = { ...check.sanitizedState, user_email: cleanSessionEmail };
+            if (restMethod === 'POST') {
+              if (!cleanRow.user_key || (cleanRow.user_key !== cleanUid && cleanRow.user_key !== cleanSessionEmail)) {
+                cleanRow.user_key = cleanUid || cleanSessionEmail;
+              }
+            } else {
+              delete cleanRow.user_key; // Never mutate PK user_key across multi-row PATCH (prevents 23505 vtm_user_finances_pkey)
+            }
+            validatedRows.push(cleanRow);
+          }
+          forwardBody = Array.isArray(forwardBody) ? validatedRows : validatedRows[0];
         }
       } else if (USER_EMAIL_SCOPED_TABLES.has(table)) {
         if (restMethod === 'GET' || restMethod === 'PATCH' || restMethod === 'DELETE') {
@@ -1180,6 +1818,49 @@ export async function handleSupabaseProxyRequest({ method, headers, body, fallba
           params.set('user_email', `ilike.${cleanSessionEmail}`);
         }
         if (restMethod === 'POST' || restMethod === 'PATCH') {
+          const rowsToCheck = Array.isArray(forwardBody) ? forwardBody : [forwardBody];
+          for (const row of rowsToCheck) {
+            if (!row || typeof row !== 'object') continue;
+            if (table === 'user_activities') {
+              const actType = String(row.activity_type || '').toUpperCase();
+              const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+              if (actType === 'PAYHERO_WEBHOOK') {
+                return { statusCode: 403, payload: { ok: false, error: 'PAYHERO_WEBHOOK records are server-only.' } };
+              }
+              if (actType === 'DEPOSIT' && String(meta.status || '').toUpperCase() === 'COMPLETED') {
+                const depRef = String(meta.payheroReference || meta.reference || '').trim();
+                if (/^Instant Deposit$/i.test(String(meta.method || '')) || !isValidServerTxReference(depRef)) {
+                  return { statusCode: 403, payload: { ok: false, error: 'Completed deposits require verified payment reference.' } };
+                }
+              }
+              if (actType === 'WITHDRAWAL' && !isValidServerTxReference(meta.reference)) {
+                return { statusCode: 400, payload: { ok: false, error: 'Withdrawal activity requires a valid reference.' } };
+              }
+            } else if (table === 'vtm_cloud_states' && String(row.state_key || '') === 'STATE_FINANCIALS') {
+              let existingRow = null;
+              try {
+                const exRes = await sbFetch(
+                  `vtm_user_finances?user_email=ilike.${encodeURIComponent(cleanSessionEmail)}&select=wallet_balance,accounts,transactions&order=last_updated.desc&limit=1`,
+                  { method: 'GET', signal: AbortSignal.timeout(4000) }
+                );
+                if (exRes.ok) {
+                  const exRows = await exRes.json().catch(() => []);
+                  if (Array.isArray(exRows) && exRows.length > 0) existingRow = exRows[0];
+                }
+              } catch {}
+              const check = await validateAndSanitizeClientFinancialMutation({
+                email: cleanSessionEmail,
+                incomingState: row.data || {},
+                existingFinRow: existingRow,
+                isSessionAdmin: false,
+                sbFetchFn: sbFetch,
+              });
+              if (!check.ok) {
+                return { statusCode: check.statusCode || 403, payload: { ok: false, error: check.error } };
+              }
+              row.data = check.sanitizedState;
+            }
+          }
           forwardBody = enforceBodyOwnership(forwardBody, (row) => {
             row.user_email = cleanSessionEmail;
             return row;

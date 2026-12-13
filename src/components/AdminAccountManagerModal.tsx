@@ -431,10 +431,18 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
           .catch(() => {});
       }
 
-      const stampedAccounts = editableAccounts.map((a) => ({
-        ...a,
-        lastActivityAt: Math.max(Number(a.lastActivityAt || 0), nowEditTs),
-      }));
+      const prevAccMap = new Map(
+        (existingFin?.accounts || []).map((a) => [a.accountNumber || a.id, Number(a.balance || 0)])
+      );
+      const stampedAccounts = editableAccounts.map((a) => {
+        const prevBal = prevAccMap.get(a.accountNumber || a.id) ?? 0;
+        const increasedLive = a.type === 'Live' && Number(a.balance || 0) > prevBal;
+        return {
+          ...a,
+          ...(increasedLive ? { lastDepositAt: nowEditTs } : {}),
+          lastActivityAt: Math.max(Number(a.lastActivityAt || 0), nowEditTs),
+        };
+      });
 
       const updatedFinState = {
         walletBalance: newWallet,
@@ -2431,7 +2439,7 @@ export const AdminAccountManagerModal: React.FC<AdminAccountManagerModalProps> =
                             ) : (
                               <div className="flex flex-col gap-0.5">
                                 <span className="font-semibold text-blue-400">
-                                  {tx.payheroReference || tx.referenceId || 'N/A'}
+                                  {tx.payheroReference || tx.referenceId || 'Missing Reference'}
                                 </span>
                                 {tx.checkoutRequestId && tx.checkoutRequestId !== (tx.payheroReference || tx.referenceId) && (
                                   <span className="text-[10px] text-slate-500">
