@@ -17,6 +17,7 @@ import {
   AdminCloudReferralEntry,
   AdminCloudReferralsSnapshot,
   extractOpenTradeCountsFromCloudPayloads,
+  PENDING_TRANSACTION_TIMEOUT_MS,
 } from '../utils/financialStorage';
 import { TradingAccount, Transaction, Position, PendingOrder, ClosedTrade } from '../types';
 import { UserAuthProfile } from '../types/botTypes';
@@ -1492,6 +1493,18 @@ class SupabaseService {
                 isValidTransactionReference(ref) &&
                 ref.length >= 8;
 
+              const parsedActTs = act.created_at ? new Date(act.created_at).getTime() : 0;
+              const actTs = Number.isFinite(parsedActTs) ? parsedActTs : 0;
+              const isMpesaDepositAct =
+                act.activity_type === 'DEPOSIT' &&
+                (/m-?pesa|stk|payhero/i.test(String(meta.method || '')) ||
+                  Boolean(meta.mpesaReceiptNumber || meta.checkoutRequestId || meta.checkoutId) ||
+                  /m-?pesa|stk|payhero/i.test(String(act.description || '')));
+              const isExpiredActPending =
+                isMpesaDepositAct &&
+                actTs > 0 &&
+                Date.now() - actTs >= PENDING_TRANSACTION_TIMEOUT_MS;
+
               let status: 'COMPLETED' | 'PENDING' | 'FAILED' = 'FAILED';
               if (act.activity_type === 'DEPOSIT_CRYPTO_PENDING') {
                 status =
@@ -1503,13 +1516,11 @@ class SupabaseService {
               } else if (rawStatus === 'FAILED') {
                 status = 'FAILED';
               } else if (rawStatus === 'PENDING') {
-                status = 'PENDING';
+                status = isExpiredActPending ? 'FAILED' : 'PENDING';
               } else if (rawStatus === 'COMPLETED') {
                 status = hasPayheroProof || isAdminMethod || isCryptoOrBankVerified ? 'COMPLETED' : 'FAILED';
               }
               const targetAcc = String(meta.targetAccount || 'VTM Wallet').trim();
-              const parsedActTs = act.created_at ? new Date(act.created_at).getTime() : 0;
-              const actTs = Number.isFinite(parsedActTs) ? parsedActTs : 0;
 
               const actKeys = [
                 meta.id,
@@ -1595,7 +1606,9 @@ class SupabaseService {
                     accountNumber: targetAcc,
                     details:
                       status === 'FAILED'
-                        ? meta.details || 'Failed'
+                        ? isExpiredActPending
+                          ? 'Failed'
+                          : meta.details || 'Failed'
                         : meta.details || act.description || `Funded to ${targetAcc}`,
                   },
                 ];
@@ -1619,9 +1632,11 @@ class SupabaseService {
                   status: nextStatus,
                   details:
                     nextStatus !== prevTx.status
-                      ? meta.details ||
-                        prevTx.details ||
-                        (nextStatus === 'FAILED' ? 'Failed' : `Funded to ${targetAcc}`)
+                      ? isExpiredActPending && nextStatus === 'FAILED'
+                        ? 'Failed'
+                        : meta.details ||
+                          prevTx.details ||
+                          (nextStatus === 'FAILED' ? 'Failed' : `Funded to ${targetAcc}`)
                       : prevTx.details,
                 };
               }
@@ -4783,8 +4798,12 @@ class SupabaseService {
 
           // Collect and deduplicate all transactions across all rows for this user
           let cleanTxs: Transaction[] = [];
+          let hadPendingRowInCloud = false;
           for (const r of rows) {
             if (Array.isArray(r.transactions)) {
+              if (r.transactions.some((rt: any) => String(rt?.status || '').toUpperCase() === 'PENDING')) {
+                hadPendingRowInCloud = true;
+              }
               cleanTxs = mergeTransactionLists(cleanTxs, r.transactions);
             }
           }
@@ -4794,9 +4813,24 @@ class SupabaseService {
             cleanTxs,
             filteredAccounts
           );
+          const rowHasExpiredPending =
+            hadPendingRowInCloud &&
+            Array.isArray(row.transactions) &&
+            row.transactions.some((rt: any) => {
+              if (String(rt?.status || '').toUpperCase() !== 'PENDING') return false;
+              const matched = cleanTxs.find((ct) => ct.id === rt.id);
+              return matched && matched.status === 'FAILED';
+            });
 
-          if (authoritativeWallet !== newestRowWallet) {
-            // Heal database in background so all rows reflect the exact reconciled balance
+          if (authoritativeWallet !== newestRowWallet || rowHasExpiredPending) {
+            // Heal database in background so all rows reflect reconciled balance & expired PENDING -> FAILED statuses
+            const patchBody: Record<string, any> = {
+              wallet_balance: authoritativeWallet,
+              last_updated: new Date().toISOString(),
+            };
+            if (rowHasExpiredPending) {
+              patchBody.transactions = cleanTxs.slice(0, 100);
+            }
             this.proxyRest(
               `vtm_user_finances?or=(${orClauses.join(',')})`,
               {
@@ -4804,10 +4838,7 @@ class SupabaseService {
                 headers: {
                   'Content-Type': 'application/json',
                 },
-                body: JSON.stringify({
-                  wallet_balance: authoritativeWallet,
-                  last_updated: new Date().toISOString(),
-                }),
+                body: JSON.stringify(patchBody),
               },
               4000
             ).catch(() => {});

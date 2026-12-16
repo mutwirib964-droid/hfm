@@ -581,12 +581,44 @@ export function sanitizeUserPayHeroMessage(
   return cleaned;
 }
 
+export const PENDING_AUDIT_LOG_TIMEOUT_MS = 5 * 60 * 1000;
+
+export function expireStalePendingAuditLogs(
+  logs: PayHeroTransactionAuditLog[],
+  nowMs = Date.now()
+): { logs: PayHeroTransactionAuditLog[]; changed: boolean } {
+  let changed = false;
+  const nextLogs = logs.map((log) => {
+    if (!log || String(log.status || '').toUpperCase() !== 'PENDING') return log;
+    const ts = Number(log.timestamp || 0);
+    if (!Number.isFinite(ts) || ts <= 0 || nowMs - ts < PENDING_AUDIT_LOG_TIMEOUT_MS) {
+      return log;
+    }
+    changed = true;
+    return {
+      ...log,
+      status: 'FAILED' as const,
+      resultCode: log.resultCode || 'FAILED',
+      resultDesc: 'Failed',
+      callbackReceivedAt: log.callbackReceivedAt || ts + PENDING_AUDIT_LOG_TIMEOUT_MS,
+    };
+  });
+  return { logs: nextLogs, changed };
+}
+
 export function getLocalPayHeroAuditLogs(): PayHeroTransactionAuditLog[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_AUDIT_LOGS);
     if (!raw) return [];
     const list = JSON.parse(raw);
-    return Array.isArray(list) ? list : [];
+    if (!Array.isArray(list)) return [];
+    const { logs, changed } = expireStalePendingAuditLogs(list);
+    if (changed) {
+      try {
+        localStorage.setItem(STORAGE_KEY_AUDIT_LOGS, JSON.stringify(logs.slice(0, 100)));
+      } catch {}
+    }
+    return logs;
   } catch {
     return [];
   }
@@ -616,7 +648,8 @@ export function saveLocalPayHeroAuditLog(log: PayHeroTransactionAuditLog): void 
     } else {
       logs.unshift(log);
     }
-    localStorage.setItem(STORAGE_KEY_AUDIT_LOGS, JSON.stringify(logs.slice(0, 100)));
+    const { logs: sanitizedLogs } = expireStalePendingAuditLogs(logs);
+    localStorage.setItem(STORAGE_KEY_AUDIT_LOGS, JSON.stringify(sanitizedLogs.slice(0, 100)));
   } catch {}
 }
 
@@ -638,11 +671,11 @@ export async function fetchPayHeroAuditLogs(): Promise<PayHeroTransactionAuditLo
               (l.reference && m.reference === l.reference) ||
               (l.payheroReference && (m.payheroReference === l.payheroReference || m.reference === l.payheroReference)) ||
               (l.checkoutId && m.checkoutId === l.checkoutId) ||
-              (l.externalReference && (l.externalReference === l.externalReference || m.reference === l.externalReference))
+              (l.externalReference && (m.externalReference === l.externalReference || m.reference === l.externalReference))
           );
           if (!exists) merged.push(l);
         });
-        return merged.sort((a, b) => b.timestamp - a.timestamp);
+        return expireStalePendingAuditLogs(merged).logs.sort((a, b) => b.timestamp - a.timestamp);
       }
     }
   } catch {}

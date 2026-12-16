@@ -234,9 +234,27 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
         }
       });
 
-      const list = mergedList.sort((a, b) => b.timestamp - a.timestamp);
+      const nowMs = Date.now();
+      const PENDING_TIMEOUT_MS = 5 * 60 * 1000;
+      const normalizedList = mergedList.map((entry) => {
+        if (
+          entry.status === 'PENDING' &&
+          Number(entry.timestamp || 0) > 0 &&
+          nowMs - Number(entry.timestamp || 0) >= PENDING_TIMEOUT_MS
+        ) {
+          return {
+            ...entry,
+            status: 'FAILED' as const,
+            resultCode: entry.resultCode || 'FAILED',
+            resultDesc: 'Failed',
+            callbackReceivedAt: entry.callbackReceivedAt || Number(entry.timestamp || 0) + PENDING_TIMEOUT_MS,
+          };
+        }
+        return entry;
+      });
+      const list = normalizedList.sort((a, b) => b.timestamp - a.timestamp);
       setLogs(list);
-      setLastRefreshedAt(Date.now());
+      setLastRefreshedAt(nowMs);
     } catch {
       // Keep existing logs on network error
     } finally {
@@ -250,12 +268,12 @@ export const AdminTransactionLogs: React.FC<AdminTransactionLogsProps> = ({
     loadLogs();
   }, [loadLogs]);
 
-  // Polling every 5 seconds if autoPoll is enabled
+  // Polling every 5 seconds if autoPoll is enabled, or 15 seconds otherwise to auto-expire 5m pending logs
   useEffect(() => {
-    if (!autoPoll) return;
+    const intervalMs = autoPoll ? 5000 : 15000;
     const interval = setInterval(() => {
       loadLogs(false);
-    }, 5000);
+    }, intervalMs);
     return () => clearInterval(interval);
   }, [autoPoll, loadLogs]);
 

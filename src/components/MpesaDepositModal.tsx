@@ -342,6 +342,71 @@ export const MpesaDepositModal: React.FC<MpesaDepositModalProps> = ({
     const pollPayHero = async () => {
       if (!isPollingRef.current || activeDepositResolvedRef.current) return;
 
+      // Hard 5-minute watchdog: any pending transaction reaching 5 minutes shifts automatically to FAILED
+      if (
+        waitingStartTimeRef.current > 0 &&
+        Date.now() - waitingStartTimeRef.current >= 5 * 60 * 1000
+      ) {
+        isPollingRef.current = false;
+        activeDepositResolvedRef.current = true;
+        clearInterval(pollTimer);
+        const failTs = Date.now();
+        const latest = latestDepositStateRef.current;
+        const primaryPayheroRef =
+          stkResult?.payheroReference ||
+          stkResult?.reference ||
+          activePayheroReferenceRef.current ||
+          activeDepositReferenceRef.current;
+        const checkoutRequestId =
+          stkResult?.checkoutRequestId ||
+          activeCheckoutRequestIdRef.current ||
+          '';
+        const externalRef =
+          stkResult?.externalReference ||
+          activeDepositReferenceRef.current ||
+          primaryPayheroRef;
+        const timeoutMsg = 'Failed';
+
+        setCancelledAt(failTs);
+        setFailureReason(timeoutMsg);
+        latest.onDepositComplete({
+          id: activeDepositTxIdRef.current || undefined,
+          amountUsd: latest.numUsd,
+          amountKes: latest.numKes,
+          method: 'M-PESA',
+          targetAccount: latest.targetAccount,
+          reference: primaryPayheroRef,
+          payheroReference: primaryPayheroRef,
+          checkoutRequestId: checkoutRequestId || undefined,
+          externalReference: externalRef,
+          phone: latest.phoneDisplay || latest.phoneInput,
+          status: 'FAILED',
+          details: timeoutMsg,
+        });
+        payheroService.postAuditLog({
+          id: activeDepositTxIdRef.current || `ph-${failTs}`,
+          reference: primaryPayheroRef,
+          payheroReference: primaryPayheroRef,
+          checkoutId: checkoutRequestId,
+          checkoutRequestId: checkoutRequestId || undefined,
+          externalReference: externalRef,
+          amountKes: latest.numKes,
+          amountUsd: latest.numUsd,
+          phone: latest.phoneDisplay || latest.phoneInput,
+          userEmail: latest.currentUser?.email || 'Trader',
+          userName: latest.currentUser?.name || 'Trader',
+          targetAccount: latest.targetAccount,
+          status: 'FAILED',
+          resultCode: 'FAILED',
+          resultDesc: timeoutMsg,
+          mpesaReceiptNumber: null,
+          timestamp: waitingStartTimeRef.current || failTs,
+          callbackReceivedAt: failTs,
+        });
+        setPayheroPopupStep('CANCELLED');
+        return;
+      }
+
       try {
         const res = await payheroService.queryTransactionStatus(primaryQueryRef, {
           reference: stkResult?.payheroReference || stkResult?.reference || activePayheroReferenceRef.current,

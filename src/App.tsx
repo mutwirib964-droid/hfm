@@ -110,9 +110,12 @@ import {
   acquireDepositCreditLock,
   isValidTransactionReference,
   hasVerifiedFundingSource,
+  PENDING_TRANSACTION_TIMEOUT_MS,
+  isMpesaDepositTransaction,
+  isExpiredMpesaPendingDeposit,
 } from './utils/financialStorage';
 import { supabaseService, UserPlatformSettings } from './services/supabaseService';
-import { getUsdKesWithdrawRate } from './services/payheroService';
+import { getUsdKesWithdrawRate, payheroService } from './services/payheroService';
 import {
   INSTRUMENT_SPECS,
   getInstrumentSpec,
@@ -620,8 +623,15 @@ export default function App() {
               );
               return !ra || Number(ra.balance || 0) !== Number(ma.balance || 0);
             });
+          const remoteTxStatusMap = new Map(
+            (remoteFin.transactions || []).map((rt) => [rt.id, rt.status])
+          );
+          const mergedTxStatusDiffersFromRemote = mergedTransactions.some(
+            (mt) => remoteTxStatusMap.has(mt.id) && remoteTxStatusMap.get(mt.id) !== mt.status
+          );
           const shouldSyncMergedBackToCloud =
             mergedAccDiffersFromRemote ||
+            mergedTxStatusDiffersFromRemote ||
             safeWallet !== Number((remoteFin.walletBalance || 0).toFixed(2));
 
           saveUserFinancials(remote.profile, stateToApply, shouldSyncMergedBackToCloud);
@@ -5176,6 +5186,108 @@ export default function App() {
       timers.forEach((timer) => clearTimeout(timer));
     };
   }, [transactions, finalizePendingWithdrawal]);
+
+  // M-PESA Deposit 5-Minute Pending Timeout Watcher:
+  // Only M-PESA deposits that remain PENDING for 5 minutes without PayHero confirmation automatically shift to FAILED (never credited).
+  useEffect(() => {
+    const activePendingMpesa = transactions.filter(
+      (t) =>
+        isMpesaDepositTransaction(t) &&
+        String(t.status || '').toUpperCase() === 'PENDING' &&
+        Number(t.timestamp || 0) > 0
+    );
+    if (activePendingMpesa.length === 0) return;
+
+    const failExpiredMpesaDeposits = () => {
+      const nowMs = Date.now();
+      const currentTxs = transactionsRef.current || [];
+      const expiredDeposits = currentTxs.filter((t) => isExpiredMpesaPendingDeposit(t, nowMs));
+      if (expiredDeposits.length === 0) return;
+
+      const expiredIds = new Set(expiredDeposits.map((t) => t.id));
+      const nextTransactions = currentTxs.map((t) =>
+        expiredIds.has(t.id)
+          ? {
+              ...t,
+              status: 'FAILED' as const,
+              details: 'Failed',
+            }
+          : t
+      );
+
+      transactionsRef.current = nextTransactions;
+      setTransactions(nextTransactions);
+      lastLocalFinancialUpdateRef.current = nowMs;
+
+      const activeUser = currentUserRef.current;
+      if (activeUser) {
+        saveUserFinancials(activeUser, {
+          walletBalance: walletBalanceRef.current,
+          accounts: accountsRef.current,
+          selectedAccountId: selectedAccountRef.current?.id,
+          transactions: nextTransactions,
+          lastUpdated: nowMs,
+        });
+        try {
+          const ch = new BroadcastChannel('vtm_global_sync');
+          ch.postMessage({ type: 'FINANCES_UPDATED', email: activeUser.email, ts: nowMs });
+          ch.close();
+        } catch {}
+
+        supabaseService.syncTransactions(activeUser, nextTransactions).catch(() => {});
+        for (const etx of expiredDeposits) {
+          supabaseService
+            .saveDeposit(activeUser, {
+              id: etx.id,
+              targetAccount: etx.accountNumber || 'VTM Wallet',
+              amountUsd: Math.abs(Number(etx.amount || 0)),
+              method: etx.method || 'M-PESA',
+              reference: etx.payheroReference || etx.reference || etx.id,
+              payheroReference: etx.payheroReference,
+              checkoutRequestId: etx.checkoutRequestId,
+              externalReference: etx.externalReference,
+              status: 'FAILED',
+              details: 'Failed',
+            })
+            .catch(() => {});
+          payheroService.postAuditLog({
+            id: etx.id,
+            reference: etx.payheroReference || etx.reference || etx.id,
+            payheroReference: etx.payheroReference || etx.reference,
+            checkoutId: etx.checkoutRequestId || '',
+            checkoutRequestId: etx.checkoutRequestId,
+            externalReference: etx.externalReference,
+            amountKes: Math.round(Math.abs(Number(etx.amount || 0)) * 129.56),
+            amountUsd: Math.abs(Number(etx.amount || 0)),
+            phone: '',
+            userEmail: activeUser.email,
+            userName: activeUser.name || 'Trader',
+            targetAccount: etx.accountNumber || 'VTM Wallet',
+            status: 'FAILED',
+            resultCode: 'FAILED',
+            resultDesc: 'Failed',
+            mpesaReceiptNumber: null,
+            timestamp: etx.timestamp || nowMs,
+            callbackReceivedAt: nowMs,
+          });
+        }
+      }
+    };
+
+    const now = Date.now();
+    if (activePendingMpesa.some((t) => now - Number(t.timestamp || 0) >= PENDING_TRANSACTION_TIMEOUT_MS)) {
+      failExpiredMpesaDeposits();
+      return;
+    }
+
+    const minRemainingMs = activePendingMpesa.reduce((minMs, t) => {
+      const remaining = PENDING_TRANSACTION_TIMEOUT_MS - (now - Number(t.timestamp || now));
+      return Math.min(minMs, remaining);
+    }, PENDING_TRANSACTION_TIMEOUT_MS);
+
+    const timer = setTimeout(failExpiredMpesaDeposits, Math.max(250, minRemainingMs + 50));
+    return () => clearTimeout(timer);
+  }, [transactions]);
 
   // Marketer OneApp Withdrawal Guarantee: Automatically sync any completed M-PESA withdrawals for marketers so none are missed
   useEffect(() => {

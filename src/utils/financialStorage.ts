@@ -38,6 +38,26 @@ const DELETED_ACCOUNTS_KEY = 'vtm_deleted_live_accounts';
 // 2 Weeks (14 days) in milliseconds for silent background idle Live account cleanup
 export const TWO_WEEKS_IDLE_MS = 14 * 24 * 60 * 60 * 1000;
 
+// 5 minutes in milliseconds before an unresolved PENDING M-PESA deposit shifts to FAILED
+export const PENDING_TRANSACTION_TIMEOUT_MS = 5 * 60 * 1000;
+
+export function isMpesaDepositTransaction(tx?: Transaction | null): boolean {
+  if (!tx || tx.type !== 'DEPOSIT') return false;
+  const method = String(tx.method || '').trim();
+  return /m-?pesa|stk|payhero/i.test(method);
+}
+
+export function isExpiredMpesaPendingDeposit(
+  tx?: Transaction | null,
+  nowMs = Date.now()
+): boolean {
+  if (!isMpesaDepositTransaction(tx)) return false;
+  if (String(tx?.status || '').toUpperCase() !== 'PENDING') return false;
+  const ts = Number(tx?.timestamp || 0);
+  if (!Number.isFinite(ts) || ts <= 0) return false;
+  return nowMs - ts >= PENDING_TRANSACTION_TIMEOUT_MS;
+}
+
 export function markAccountDeletedLocally(userEmail: string | undefined | null, accountNumber: string): void {
   if (!accountNumber) return;
   const cleanEmail = (userEmail || 'default').trim().toLowerCase();
@@ -1679,6 +1699,7 @@ export function sanitizeRealTransactions(txs?: Transaction[] | null): Transactio
     extraKeys.forEach((k) => seenIds.add(k));
 
     let normalizedStatus: Transaction['status'] = tx.status;
+    let timedOutMpesaDeposit = false;
     if (tx.type === 'WITHDRAWAL') {
       const raw = String(tx.status || '').toUpperCase();
       const detailsStr = String(tx.details || '');
@@ -1701,8 +1722,18 @@ export function sanitizeRealTransactions(txs?: Transaction[] | null): Transactio
     } else if (tx.type === 'DEPOSIT') {
       // Deposits are strictly PENDING, COMPLETED, or FAILED
       const raw = String(tx.status || '').toUpperCase();
-      normalizedStatus =
-        raw === 'COMPLETED' ? 'COMPLETED' : raw === 'PENDING' ? 'PENDING' : 'FAILED';
+      if (raw === 'COMPLETED') {
+        normalizedStatus = 'COMPLETED';
+      } else if (raw === 'PENDING') {
+        if (isExpiredMpesaPendingDeposit(tx)) {
+          normalizedStatus = 'FAILED';
+          timedOutMpesaDeposit = true;
+        } else {
+          normalizedStatus = 'PENDING';
+        }
+      } else {
+        normalizedStatus = 'FAILED';
+      }
     }
 
     const cleanedMethod = tx.method
@@ -1713,7 +1744,9 @@ export function sanitizeRealTransactions(txs?: Transaction[] | null): Transactio
       : tx.method;
 
     let cleanedDetails: string | undefined;
-    if (tx.type === 'DEPOSIT' && normalizedStatus === 'FAILED') {
+    if (timedOutMpesaDeposit) {
+      cleanedDetails = 'Failed';
+    } else if (tx.type === 'DEPOSIT' && normalizedStatus === 'FAILED') {
       const rawDet = String(tx.details || '').trim();
       if (
         !rawDet ||

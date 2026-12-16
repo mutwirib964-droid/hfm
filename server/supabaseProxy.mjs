@@ -605,10 +605,31 @@ export async function validateAndSanitizeClientFinancialMutation({
   let hasNewPendingOrCompletedWithdrawal = false;
   let newWithdrawalsTotal = 0;
 
+  const PENDING_TRANSACTION_TIMEOUT_MS = 5 * 60 * 1000;
+  const validationNowMs = Date.now();
+
   for (const tx of incomingTxs) {
     if (!tx || typeof tx !== 'object') continue;
     const txType = String(tx.type || '').toUpperCase();
-    const txStatus = String(tx.status || '').toUpperCase();
+    const rawTxStatus = String(tx.status || '').toUpperCase();
+    const txTs = Number(tx.timestamp || 0);
+    const isMpesaDeposit =
+      txType === 'DEPOSIT' &&
+      /m-?pesa|stk|payhero/i.test(String(tx.method || '').trim());
+    const isExpiredPending =
+      rawTxStatus === 'PENDING' &&
+      isMpesaDeposit &&
+      Number.isFinite(txTs) &&
+      txTs > 0 &&
+      validationNowMs - txTs >= PENDING_TRANSACTION_TIMEOUT_MS;
+    const txStatus = isExpiredPending ? 'FAILED' : rawTxStatus;
+    const effectiveTx = isExpiredPending
+      ? {
+          ...tx,
+          status: 'FAILED',
+          details: 'Failed',
+        }
+      : tx;
     const primaryRef = String(tx.payheroReference || tx.reference || '').trim();
     const txKeys = collectTxKeys(tx);
     const existingMatch = txKeys.map((k) => existingTxByKey.get(k)).find(Boolean);
@@ -623,7 +644,7 @@ export async function validateAndSanitizeClientFinancialMutation({
           };
         }
         sanitizedTxs.push({
-          ...tx,
+          ...effectiveTx,
           reference: '',
           status: 'FAILED',
           details: 'Blocked: Missing withdrawal reference',
@@ -643,7 +664,7 @@ export async function validateAndSanitizeClientFinancialMutation({
         hasNewPendingOrCompletedWithdrawal = true;
         newWithdrawalsTotal = Number((newWithdrawalsTotal + amt).toFixed(2));
       }
-      sanitizedTxs.push(tx);
+      sanitizedTxs.push(effectiveTx);
       continue;
     }
 
@@ -748,7 +769,7 @@ export async function validateAndSanitizeClientFinancialMutation({
       continue;
     }
 
-    sanitizedTxs.push(tx);
+    sanitizedTxs.push(effectiveTx);
   }
 
   if (hasNewPendingOrCompletedWithdrawal && newWithdrawalsTotal > existingTotalReal + verifiedNewDepositCreditUsd + 0.05) {

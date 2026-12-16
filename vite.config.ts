@@ -2951,6 +2951,24 @@ function payheroStkPlugin() {
     }
 
     if (req.method === 'GET') {
+      const nowMs = Date.now();
+      for (let i = 0; i < payheroAuditLogs.length; i++) {
+        const entry = payheroAuditLogs[i];
+        if (
+          entry &&
+          String(entry.status || '').toUpperCase() === 'PENDING' &&
+          Number(entry.timestamp || 0) > 0 &&
+          nowMs - Number(entry.timestamp || 0) >= 5 * 60 * 1000
+        ) {
+          payheroAuditLogs[i] = {
+            ...entry,
+            status: 'FAILED',
+            resultCode: entry.resultCode || 'FAILED',
+            resultDesc: 'Failed',
+            callbackReceivedAt: entry.callbackReceivedAt || Number(entry.timestamp || 0) + 5 * 60 * 1000,
+          };
+        }
+      }
       res.statusCode = 200;
       res.end(
         JSON.stringify({
